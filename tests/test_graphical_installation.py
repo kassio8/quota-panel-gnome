@@ -51,21 +51,15 @@ class GraphicalInstallationTests(unittest.TestCase):
     def messages(self):
         return [json.loads(line) for line in self.dialogs.read_text().splitlines()]
 
-    def test_click_installs_registers_launcher_and_recognizes_no_code_change(self):
+    def test_source_installer_reports_result_without_requiring_zenity_for_extension(self):
         first = self.run_gui()
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("--info", self.messages()[-1])
         self.assertIn("saia da sessão", " ".join(self.messages()[-1]))
-        launcher = self.root / "share/applications/codex-quota-update.desktop"
-        self.assertTrue(launcher.is_file())
-        text = launcher.read_text()
-        self.assertIn("Terminal=false", text)
-        self.assertIn("install-gui.sh", text)
-        self.assertIn("Atualizar Quota Panel", text)
-        subprocess.run(["desktop-file-validate", str(launcher)], check=True, capture_output=True)
+        self.assertFalse((self.root / "share/applications/codex-quota-update.desktop").exists())
         second = self.run_gui()
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertNotIn("saia da sessão", " ".join(self.messages()[-1]))
+        self.assertNotIn("saia da sessão", " ".join(self.messages()[-1]).lower())
 
     def test_codex_saved_path_works_without_codex_on_desktop_path(self):
         self.assertEqual(self.run_gui().returncode, 0)

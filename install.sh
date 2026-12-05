@@ -41,8 +41,6 @@ while IFS= read -r relative || [ -n "$relative" ]; do
 done < "$source_dir/extension-files.txt"
 glib-compile-schemas --strict "$target/schemas"
 printf '%s\n' "$codex_bin" > "$target/codex-path.txt"
-python3 "$source_dir/create-launcher.py" "$data_home/applications/codex-quota-update.desktop"
-
 if ! gnome-extensions enable "$uuid"; then
     printf '%s\n' 'A extensão foi copiada. Saia da sessão GNOME e entre novamente.'
     printf '%s\n' 'Depois, abra o aplicativo Extensões e ative Quota Panel.'

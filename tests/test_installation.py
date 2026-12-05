@@ -48,7 +48,9 @@ class InstallationTests(unittest.TestCase):
                 "quota-panel-color.svg", "quota-panel-symbolic.svg", "quota-panel-terminal-symbolic.svg",
                 f"schemas/{SCHEMA}.gschema.xml",
             ):
-                self.assertEqual((target / name).read_bytes(), (ROOT / name).read_bytes(), name)
+                if name != "metadata.json":
+                    self.assertEqual((target / name).read_bytes(), (ROOT / name).read_bytes(), name)
+            self.assertIsNone(json.loads((target / "metadata.json").read_text())["distribution-version"])
             self.assertTrue((target / "schemas/gschemas.compiled").stat().st_size)
             self.assertEqual(json.loads((target / "metadata.json").read_text())["version"], 7)
             self.assertEqual((target / "codex-path.txt").read_text().strip(), str(binaries / "codex"))

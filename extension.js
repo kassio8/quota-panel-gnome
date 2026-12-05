@@ -13,9 +13,21 @@ import {watchAppearance} from './appearance.js';
 import {watchRefreshInterval} from './refresh.js';
 
 const PROCESS_TIMEOUT_SECONDS = 20;
+const UPDATE_LAUNCHER = 'org.kassio8.QuotaPanel.Updater.desktop';
+
+function isLegacyQuotaPanelLauncher(text) {
+    return text.includes('Name=Atualizar Quota Panel')
+        && /^Exec=\/bin\/sh\s+".*install-gui\.sh"$/m.test(text)
+        && /^Icon=.*quota-panel-color\.svg$/m.test(text);
+}
 
 export default class CodexQuotaExtension extends Extension {
     enable() {
+        try {
+            this._ensureUpdateLauncher();
+        } catch (error) {
+            console.warn(`Quota Panel: o atalho do atualizador não pôde ser criado: ${error}`);
+        }
         this._generation = (this._generation ?? 0) + 1;
         this._indicator = new PanelMenu.Button(0.0, this.metadata.name, false);
         const box = new St.BoxLayout({style_class: 'panel-status-menu-box'});
@@ -43,6 +55,11 @@ export default class CodexQuotaExtension extends Extension {
     }
 
     disable() {
+        try {
+            this._removeUpdateLauncher();
+        } catch (error) {
+            console.warn(`Quota Panel: o atalho do atualizador não pôde ser removido: ${error}`);
+        }
         this._generation++;
         this._stopAppearance?.();
         this._stopAppearance = null;
@@ -62,6 +79,71 @@ export default class CodexQuotaExtension extends Extension {
         this._icon = null;
         this._label = null;
         this._busy = false;
+    }
+
+    _ensureUpdateLauncher() {
+        const dataHome = GLib.get_user_data_dir();
+        const supportDir = GLib.build_filenamev([dataHome, 'quota-panel-updater']);
+        const applications = GLib.build_filenamev([dataHome, 'applications']);
+        GLib.mkdir_with_parents(supportDir, 0o755);
+        GLib.mkdir_with_parents(applications, 0o755);
+        for (const name of ['updater.py', 'updater-ui.js', 'quota-panel-color.svg']) {
+            const [, bytes] = Gio.File.new_for_path(GLib.build_filenamev([this.path, name])).load_contents(null);
+            Gio.File.new_for_path(GLib.build_filenamev([supportDir, name]))
+                .replace_contents(bytes, null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        }
+        const quote = value => `"${value.replace(/[%\\"]/g, char => char === '%' ? '%%' : `\\${char}`)}"`;
+        const legacy = Gio.File.new_for_path(GLib.build_filenamev([applications, 'codex-quota-update.desktop']));
+        if (legacy.query_exists(null)) {
+            try {
+                const [, contents] = legacy.load_contents(null);
+                const oldText = new TextDecoder().decode(contents);
+                if (isLegacyQuotaPanelLauncher(oldText))
+                    legacy.delete(null);
+            } catch (error) {
+                console.warn(`Quota Panel: não foi possível migrar o atalho anterior: ${error}`);
+            }
+        }
+        const desktopPath = GLib.build_filenamev([applications, UPDATE_LAUNCHER]);
+        const desktopFile = Gio.File.new_for_path(desktopPath);
+        if (desktopFile.query_exists(null)) {
+            try {
+                const [, contents] = desktopFile.load_contents(null);
+                if (!new TextDecoder().decode(contents).includes('X-QuotaPanel-Owned=true'))
+                    return; // Never replace another application's desktop entry.
+            } catch (_error) {
+                return;
+            }
+        }
+        const launcher = `[Desktop Entry]\nType=Application\nName=Atualizar Quota Panel\nComment=Verifica Releases oficiais do Quota Panel\nExec=gjs -m ${quote(GLib.build_filenamev([supportDir, 'updater-ui.js']))}\nTryExec=gjs\nIcon=${GLib.build_filenamev([supportDir, 'quota-panel-color.svg'])}\nTerminal=false\nCategories=Utility;\nStartupNotify=false\nX-QuotaPanel-Owned=true\n`;
+        desktopFile.replace_contents(launcher, null, false,
+            Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+
+    }
+
+    _removeUpdateLauncher() {
+        const applications = GLib.build_filenamev([GLib.get_user_data_dir(), 'applications']);
+        const file = Gio.File.new_for_path(GLib.build_filenamev([applications, UPDATE_LAUNCHER]));
+        if (file.query_exists(null)) {
+            try {
+                const [, contents] = file.load_contents(null);
+                if (new TextDecoder().decode(contents).includes('X-QuotaPanel-Owned=true'))
+                    file.delete(null);
+            } catch (error) {
+                console.warn(`Quota Panel: não foi possível remover o atalho: ${error}`);
+            }
+        }
+        const legacy = Gio.File.new_for_path(GLib.build_filenamev([applications, 'codex-quota-update.desktop']));
+        try {
+            if (legacy.query_exists(null)) {
+                const [, contents] = legacy.load_contents(null);
+                const text = new TextDecoder().decode(contents);
+                if (isLegacyQuotaPanelLauncher(text))
+                    legacy.delete(null);
+            }
+        } catch (error) {
+            console.warn(`Quota Panel: não foi possível remover o atalho antigo: ${error}`);
+        }
     }
 
     async _refresh() {

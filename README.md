@@ -2,56 +2,84 @@
 
 ![Ícone do Quota Panel](quota-panel-color.svg)
 
-Criador: **[kassio8](https://github.com/kassio8)**. Projeto independente, sem vínculo, patrocínio ou aprovação da OpenAI ou do projeto GNOME. Codex é um produto da OpenAI; o nome identifica apenas o CLI com o qual esta extensão funciona.
+O Quota Panel mostra na barra superior a porcentagem usada da janela de cinco horas da assinatura Codex. O menu apresenta as janelas informadas pelo Codex e seus horários de renovação. O número exibido não representa um total diário de tokens.
 
-Mostra a cota usada da assinatura Codex na barra superior. O indicador exibe somente a porcentagem da janela de 5 horas, como `4%`. Esse valor não representa um total diário de tokens. O menu mantém todas as janelas informadas pelo Codex, seus percentuais e horários de renovação. Quando a janela de 5 horas está indisponível, o indicador mostra `—`.
+Projeto independente criado por [kassio8](https://github.com/kassio8), sem vínculo, patrocínio ou aprovação da OpenAI ou do GNOME. O nome Codex identifica o CLI com que a extensão funciona.
 
-Para desenvolver ou revisar o projeto, consulte o [guia de arquitetura](README-ARQUITETURA.md).
+## Compatibilidade
 
-## Compatibilidade e estado da distribuição
+O GNOME 46 foi validado em sessão real. A primeira Release estável proposta, `1.0.0`, destina-se somente a essa versão do GNOME.
 
-O projeto gera dois **pacotes candidatos de teste**:
+Os alvos de desenvolvimento são GNOME 42–44 (legado) e 45–51 (moderno). Os demais alvos têm cobertura nos testes automatizados aplicáveis e ainda aguardam validação individual em sessão real. Veja os resultados em [DISTRIBUTION.md](DISTRIBUTION.md).
 
-- `quota-panel-legacy.shell-extension.zip`: GNOME 42, 43 e 44, com módulos legados.
-- `quota-panel-modern.shell-extension.zip`: GNOME 45 a 51, com módulos ESM.
+## Requisitos e dependências
 
-A geração e os testes automatizados não equivalem à validação em cada desktop. A nova versão ainda precisa passar pelos testes de sessão descritos em [DISTRIBUTION.md](DISTRIBUTION.md). Não há promessa de suporte automático a futuras versões. Nenhum pacote foi publicado no GNOME Extensions nesta etapa.
+### Usar a extensão instalada por ZIP
 
-## Requisitos
+- Uma sessão GNOME em versão alvo e o GJS fornecido pelo GNOME Shell.
+- Codex CLI instalado e autenticado na conta do próprio usuário.
+- GTK4 e libadwaita para abrir as configurações e a interface de atualização. Eles acompanham normalmente o GNOME.
+- Python 3.9 ou superior para usar o atualizador manual, que usa apenas a biblioteca padrão para validar Releases e ZIPs. Python não é necessário para o indicador consultar cotas.
 
-- GNOME Shell em uma das versões alvo, GJS, GTK4 e libadwaita.
-- Codex CLI instalado e autenticado pelo próprio usuário.
-- Para gerar pacotes ou usar o instalador do projeto: Python 3 e `glib-compile-schemas`.
+A extensão não inclui nem instala Codex CLI, Python, Node.js ou credenciais. Ela chama `codex app-server` localmente e não envia prompts. O leitor limita a resposta a 1 MiB e a consulta a 15 segundos; o Shell interrompe o processo após 20 segundos.
 
-O pacote da extensão não inclui Python, o executável Codex, credenciais ou instaladores de dependências. A consulta usa um processo GJS curto e o `codex app-server`; não envia prompts. O leitor limita a resposta a 1 MiB e a consulta a 15 segundos. O Shell mantém um watchdog de 20 segundos e impede consultas sobrepostas.
+### Instalar pelo código-fonte
 
-## Instalar um pacote para teste
-
-Baixe o ZIP em [Releases](https://github.com/kassio8/quota-panel-gnome/releases), crie uma pasta `dist/` e coloque o arquivo nela. Os exemplos abaixo partem da pasta que contém `dist/`. Confira sua versão com `gnome-shell --version`. Use apenas o ZIP correspondente. Por exemplo, no GNOME 42–44:
+Para obter a fonte e executar `install.sh`, use Git, Python 3, `glib-compile-schemas` e GNOME Shell. No Ubuntu, os pacotes são:
 
 ```bash
-gnome-extensions install --force dist/quota-panel-legacy.shell-extension.zip
+sudo apt update
+sudo apt install git python3 libglib2.0-bin
 ```
 
-No GNOME 45–51:
+O instalador não instala dependências do sistema automaticamente. Os nomes podem variar em outras distribuições; consulte a documentação do gerenciador de pacotes local.
+
+### Abrir o instalador gráfico por fonte
+
+O script `install-gui.sh` usa Zenity para apresentar o resultado da instalação. No Ubuntu:
 
 ```bash
-gnome-extensions install --force dist/quota-panel-modern.shell-extension.zip
+sudo apt install zenity
 ```
 
-Saia da sessão e entre novamente para carregar alterações de código. Depois, ative pelo aplicativo **Extensões** ou execute:
+Zenity não é necessário para carregar a extensão nem consultar cotas. O atalho de atualização usa GJS, GTK4 e libadwaita; não depende do Zenity.
+
+### Codex CLI
+
+Instale o Codex CLI seguindo o [guia oficial de instalação e início de sessão](https://developers.openai.com/codex/cli/). No terminal, confirme que está disponível:
+
+```bash
+codex --version
+```
+
+Depois, execute `codex` e siga as opções de início de sessão documentadas no guia oficial. A extensão não pede nem lê diretamente tokens.
+
+### Desenvolvimento e testes
+
+Além dos requisitos acima, a validação completa usa GJS, Node.js, Python 3, `glib-compile-schemas`, `desktop-file-validate` e GTK4/libadwaita para o teste da janela. No Ubuntu:
+
+```bash
+sudo apt install gjs nodejs libglib2.0-bin desktop-file-utils gir1.2-gtk-4.0 gir1.2-adw-1
+```
+
+Esses pacotes são para desenvolvimento/testes e não são dependências de consulta da extensão. Os pacotes GTK/GJS geralmente já estão presentes numa instalação GNOME.
+
+## Instalação pelo ZIP
+
+Quando a Release estável `v1.0.0` estiver publicada, baixe `quota-panel-modern.shell-extension.zip` e `SHA256SUMS` dessa mesma [Release](https://github.com/kassio8/quota-panel-gnome/releases). Ela terá somente o ZIP para GNOME 46. Confira a versão do GNOME, verifique o ZIP e instale a partir da pasta do download:
+
+```bash
+gnome-shell --version
+sha256sum -c SHA256SUMS && gnome-extensions install --force quota-panel-modern.shell-extension.zip
+```
+
+Saia e entre novamente na sessão. Se necessário, ative a extensão:
 
 ```bash
 gnome-extensions enable codex-quota@kassio8
 ```
 
-Não instale os dois pacotes juntos: eles compartilham o mesmo UUID.
-
-O identificador interno `codex-quota@kassio8` identifica a extensão no GNOME; não aponta para um computador nem uma conta. Os ZIPs não levam caminhos pessoais, configurações ou dependências do autor. Cada pessoa precisa ter o Codex CLI instalado e autenticado na própria conta. A extensão procura o CLI no PATH e nas pastas `~/.local/bin` e `~/.npm-global/bin` do usuário atual, inclusive quando essas pastas não aparecem no PATH da sessão gráfica.
-
-Se o Codex estiver em outro local, execute `command -v codex` no terminal desse computador e informe o resultado em **Configurações → Caminho do executável**. Isso também atende instalações via NVM; o processo recebe a pasta do executável no PATH para encontrar o Node instalado ao lado dele. Para voltar à detecção automática, deixe o campo vazio.
-
-## Instalar a partir do projeto
+## Instalação pelo repositório
 
 ```bash
 git clone https://github.com/kassio8/quota-panel-gnome.git
@@ -59,80 +87,69 @@ cd quota-panel-gnome
 sh install.sh
 ```
 
-O instalador detecta a versão do GNOME e gera os adaptadores adequados. Preserva as configurações, registra o caminho do Codex e cria o atalho **Atualizar Quota Panel**. Requer o Codex CLI já instalado. A interface gráfica usa Zenity e informa quando é necessário sair e entrar na sessão; ela nunca encerra a sessão automaticamente.
+O instalador monta os arquivos para a versão do GNOME detectada, preserva as configurações existentes e tenta ativar a extensão. Caso a sessão atual não carregue o código novo, saia e entre novamente. Para a janela de resultado, execute `sh install-gui.sh` depois de instalar Zenity.
 
-O instalador gera o atalho com o caminho desta cópia do projeto. Para gerar apenas o atalho, execute `python3 create-launcher.py ~/.local/share/applications/codex-quota-update.desktop`. Se mover o projeto, gere o atalho novamente. Atalhos locais não são distribuídos no repositório nem nos ZIPs.
+## Como utilizar
+
+O indicador fica na barra superior. O menu mostra as janelas de cota, a última hora de consulta e as ações **Atualizar agora** e **Configurações…**. Para a extensão consultar a conta correta, o Codex CLI deve estar instalado e autenticado para o mesmo usuário da sessão gráfica.
+
+Se o CLI estiver fora dos locais detectados, execute `command -v codex` no terminal e informe o caminho absoluto em **Configurações → Caminho do executável**. Caminhos com espaços são aceitos. Deixe o campo vazio para voltar à detecção automática.
 
 ## Configurações
 
-Abra o menu do indicador e selecione **Configurações…**.
+- **Tipo de logo:** colorida, monocromática ou terminal.
+- **Tamanho da logo:** 12 a 24 pixels.
+- **Intervalo entre consultas:** 30 a 900 segundos.
+- **Caminho do executável:** caminho absoluto do Codex CLI ou vazio para detecção automática.
 
-- **Tipo de logo:** Colorida, Monocromática ou Terminal. As três opções usam desenhos próprios do Quota Panel, sem logos da OpenAI.
-- **Tamanho da logo:** 12 a 24 pixels; padrão de 16 pixels.
-- **Intervalo entre consultas:** 30 a 900 segundos; padrão para instalações novas de 60 segundos. Valores já salvos, inclusive 30 segundos, são preservados. A alteração substitui o timer imediatamente.
-- **Caminho do executável:** caminho absoluto do Codex CLI, sem argumentos. Deixe vazio para procurar `codex` no PATH da sessão gráfica, em `~/.local/bin` e em `~/.npm-global/bin`. O caminho gravado pelo instalador anterior é usado apenas como último recurso. Caminhos com espaços são aceitos.
+As opções ficam em GSettings e persistem entre sessões. Restaurar o padrão redefine somente tipo e tamanho da logo.
 
-As configurações usam GSettings e persistem entre sessões. O controle **Restaurar padrão** restaura apenas o tipo e o tamanho da logo. Alterar o caminho do Codex afeta a próxima consulta; o menu também oferece **Atualizar agora**. A interface permanece em português nesta versão.
+## Como atualizar
 
-## Gerar os pacotes
+As atualizações são manuais e opcionais. A consulta ocorre somente quando você abre o atalho **Atualizar Quota Panel** no menu de aplicativos. Não há verificações periódicas em segundo plano nem instalações sem sua autorização. A janela apresenta as mudanças da Release antes de baixar o pacote e mostra notas acumuladas quando você pulou versões, se o histórico estiver disponível.
 
-```bash
-cd quota-panel-gnome
-sh package.sh
-```
+Escolha **Agora não** ou feche a janela para encerrar sem alterar a instalação. Recusar não prejudica a consulta de cotas nem o uso da versão atual; você pode abrir o atalho novamente quando quiser.
 
-Os dois ZIPs são gravados em `dist/`. `build.py` converte apenas as formas de importação conhecidas, rejeitando mudanças que exijam novos adaptadores. A lógica de apresentação, atualização e preferências vem da mesma base. `reader.js` roda como programa GJS independente nos dois pacotes.
+Quando a versão instalada é conhecida, o atualizador só instala uma Release estável com versão superior. Uma instalação sem versão de distribuição identificada pode migrar para a Release estável compatível.
 
-O manifesto `extension-files.txt` limita os arquivos distribuídos. O arquivo antigo `reader.py` permanece como referência no projeto, mas não entra nos pacotes. Os ícones próprios `quota-panel-*.svg` acompanham a extensão. Consulte [NOTICE](NOTICE) e [LICENSE](LICENSE) para a licença do material distribuído.
+A extensão cria o atalho ao ativar, remove-o na desativação normal e o recria na próxima ativação. A extensão copia os componentes do atualizador para a área de dados do usuário, portanto o atalho não depende de manter o repositório clonado. O atualizador aceita somente Releases estáveis oficiais, valida pacote, versão, compatibilidade e SHA-256 antes de substituir os arquivos. Ao concluir, saia e entre novamente na sessão quando solicitado.
 
-Para gerar um candidato restrito ao GNOME 46, use uma pasta separada dos candidatos de outras versões:
+O atualizador troca os dois diretórios em uma única operação no Linux. Se o sistema de arquivos não oferecer suporte à troca atômica, a atualização é cancelada e a instalação atual é preservada.
 
-```bash
-python3 build.py --shell-version 46 --output dist/gnome-46
-```
+A versão anterior fica em `gnome-shell/extensions/codex-quota@kassio8.quota-panel-backup`, dentro do diretório de dados do usuário. Se o processo for interrompido logo após a troca, ou se houver um conflito no destino do backup após a troca, procure a cópia em `gnome-shell/extensions/.quota-panel-recovery-*/previous`. Se a interrupção ocorreu antes da troca, esse diretório pode conter apenas o pacote novo preparado. Confira a versão em `metadata.json` antes de usar uma cópia. A recuperação é manual e pode ser feita sem carregar a extensão.
 
-Isso gera somente o ZIP moderno, declarando apenas GNOME 46. A seleção da versão não comprova funcionamento nessa sessão.
+Se o atualizador informar um conflito de backup ou uma recuperação pendente, confira o caminho mostrado na mensagem. Com a janela do atualizador fechada, mova o item para uma pasta segura fora de `gnome-shell/extensions` antes de tentar novamente. Preserve os arquivos de terceiros e a única cópia da versão anterior. Se não souber o que o item contém, guarde-o inteiro.
 
-## Verificar
+O atualizador sincroniza arquivos e diretórios com `fsync`. A durabilidade em queda de energia depende do sistema de arquivos e do armazenamento. Aguarde o fim da atualização antes de desinstalar. O GNOME não usa o bloqueio do atualizador e pode disputar a remoção dos arquivos. Se o diretório já estiver ausente na troca, o atualizador não o recria.
 
-O comando completo exige também Node.js (testes do controlador e sintaxe dos pacotes) e `desktop-file-validate` (testes do instalador). Execute fora do sandbox para permitir o teste gráfico GTK/Broadway:
-
-```bash
-cd quota-panel-gnome
-python3 validate.py
-```
-
-Qualquer falha **ou teste ignorado** produz código de saída 1. O sucesso automatizado não substitui os testes de sessão de [DISTRIBUTION.md](DISTRIBUTION.md). Os testes do controlador usam processos, relógio e UI simulados; os testes do leitor usam subprocessos reais com servidores simulados.
-
-Para executar as partes separadamente:
-
-```bash
-cd quota-panel-gnome
-glib-compile-schemas --strict schemas
-for test in test_presentation test_appearance test_refresh test_preferences test_quota; do
-    GSETTINGS_BACKEND=memory gjs -m "tests/$test.js" || exit 1
-done
-python3 -m unittest discover -s tests -v
-```
-
-Os testes usam servidores Codex simulados e configurações isoladas; não consultam a assinatura pessoal. O teste de janela GTK usa Broadway e informa quando o ambiente não permite iniciá-lo. Testes do formato legado executados num GJS moderno não substituem um desktop GNOME 42 real.
-
-Para consultar manualmente a conta local:
-
-```bash
-gjs -m reader.js
-```
-
-O resultado é JSON com `status` igual a `ok`, `unavailable` ou `error`. A extensão mostra percentuais de cota, não uma contagem exata de tokens. Em erros, não apresenta dados anteriores como atuais.
-
-## Remover
+## Como desinstalar
 
 ```bash
 gnome-extensions uninstall codex-quota@kassio8
 ```
 
+No fluxo normal, a desativação remove o atalho e preserva as preferências. Se a extensão já estiver desativada, o GNOME não chama uma rotina adicional ao desinstalá-la. Se um encerramento abrupto ou uma falha de limpeza deixar um atalho órfão, a próxima ativação reconcilia o atalho. Se a extensão tiver sido removida e o atalho persistir, remova `org.kassio8.QuotaPanel.Updater.desktop` em `$XDG_DATA_HOME/applications` (ou `~/.local/share/applications`).
+
+## Solução de problemas
+
+- **Indicador ausente:** abra o aplicativo Extensões, confirme que Quota Panel está ativado e entre novamente na sessão.
+- **CLI não encontrado:** confirme `codex --version`, autenticação e o caminho configurado.
+- **Atualização indisponível:** confira a conexão com a API do GitHub e se há uma Release estável com o pacote para sua versão alvo do GNOME.
+- **Atualizador indisponível:** confirme que Python 3 está instalado. O erro não interfere na consulta de cotas.
+
+## Desenvolvimento
+
+Na raiz do projeto:
+
+```bash
+python3 validate.py
+sh package.sh
+```
+
+Os pacotes de desenvolvimento são gerados em `dist/`. Consulte [README-ARQUITETURA.md](README-ARQUITETURA.md) para a estrutura interna e [DISTRIBUTION.md](DISTRIBUTION.md) para empacotamento, validação e publicação. Não distribua ZIPs antes da validação em sessões GNOME reais das versões declaradas.
+
 ## Privacidade e licença
 
-A extensão consulta o processo local `codex app-server` e lê a resposta de cotas. Não lê diretamente arquivos de credenciais, não envia prompts e não inclui telemetria própria. O Codex CLI realiza a comunicação autenticada necessária com seu serviço. Não envie tokens, arquivos de autenticação ou respostas pessoais em issues.
+A extensão consulta o processo local `codex app-server`, lê a resposta de cotas e não envia prompts ou telemetria própria. O CLI é responsável pela comunicação autenticada. O atualizador acessa manualmente a API e os assets públicos das Releases oficiais do GitHub; não solicita tokens ou credenciais. Não publique tokens, arquivos de autenticação nem respostas pessoais em issues.
 
-Código e ícones próprios: **GPL-2.0-or-later**. Veja [LICENSE](LICENSE) e [NOTICE](NOTICE). A licença do projeto não concede direitos sobre marcas de terceiros. O nome público é Quota Panel para GNOME, por kassio8; nomes semelhantes em outros projetos não indicam vínculo.
+Código e ícones próprios sob GPL-2.0-or-later. Veja [LICENSE](LICENSE) e [NOTICE](NOTICE). A licença não concede direitos sobre marcas de terceiros.

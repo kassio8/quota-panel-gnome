@@ -7,6 +7,8 @@ preferences-ui.js
 metadata.json
 reader.js
 quota.js
+updater.py
+updater-ui.js
 quota-panel-color.svg
 quota-panel-symbolic.svg
 quota-panel-terminal-symbolic.svg

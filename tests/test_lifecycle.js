@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
+const childProcess = require('node:child_process');
 const vm = require('node:vm');
 const {test} = require('node:test');
 
@@ -13,6 +15,7 @@ function controller() {
     let nextId = 0;
     const GLib = {
         PRIORITY_DEFAULT: 0, SOURCE_REMOVE: false,
+        get_user_data_dir: () => '/tmp/test-data',
         build_filenamev: parts => parts.join('/'),
         timeout_add_seconds(_priority, _seconds, callback) {
             timers.set(++nextId, callback);
@@ -21,6 +24,7 @@ function controller() {
         Source: {remove: id => assert.equal(timers.delete(id), true)},
     };
     const Gio = {
+        File: {new_for_path: () => ({query_exists: () => false})},
         SubprocessFlags: {STDOUT_PIPE: 1, STDERR_PIPE: 2},
         Subprocess: {new(argv) {
             assert.deepEqual(Array.from(argv), ['gjs', '-m', '/extension/reader.js', '/bin/codex with spaces']);
@@ -54,6 +58,42 @@ function controller() {
         _render: quota => rendered.push(quota),
     });
     return {extension, processes, timers, rendered};
+}
+
+function launcherController(dataHome = '/home/user/data') {
+    const files = new Map([
+        ['/extension/updater.py', Buffer.from('backend')],
+        ['/extension/updater-ui.js', Buffer.from('ui')],
+        ['/extension/quota-panel-color.svg', Buffer.from('<svg/>')],
+    ]);
+    const GLib = {
+        get_user_data_dir: () => dataHome,
+        build_filenamev: parts => parts.join('/'),
+        mkdir_with_parents() {},
+    };
+    const Gio = {
+        FileCreateFlags: {REPLACE_DESTINATION: 1},
+        File: {new_for_path(path) {
+            return {
+                query_exists: () => files.has(path),
+                load_contents() {
+                    if (!files.has(path)) throw Error('not found');
+                    return [true, files.get(path)];
+                },
+                replace_contents(value) { files.set(path, Buffer.from(value)); },
+                delete() { files.delete(path); },
+            };
+        }},
+    };
+    const source = fs.readFileSync(path.join(__dirname, '../extension.js'), 'utf8')
+        .replace(/^import .*;\n/gm, '')
+        .replace('export default class', 'class');
+    const Extension = vm.runInNewContext(`${source}\nCodexQuotaExtension;`, {
+        Extension: class {}, Gio, GLib, console: {warn() {}}, TextDecoder,
+    });
+    const extension = new Extension();
+    extension.path = '/extension';
+    return {extension, files};
 }
 
 test('concurrent refreshes start only one process; completion permits another', async () => {
@@ -134,4 +174,44 @@ test('malformed output, unknown status and IO errors clear old data and release 
         assert.equal(extension._busy, false);
         assert.equal(timers.size, 0);
     }
+});
+
+test('launcher is created, removed and recreated under the configured XDG data home', () => {
+    const {extension, files} = launcherController('/home/user/data with spaces');
+    const desktop = '/home/user/data with spaces/applications/org.kassio8.QuotaPanel.Updater.desktop';
+    extension._ensureUpdateLauncher();
+    assert.ok(files.has(desktop));
+    assert.match(files.get(desktop).toString(), /X-QuotaPanel-Owned=true/);
+    assert.match(files.get(desktop).toString(), /data with spaces\/quota-panel-updater\/updater-ui.js/);
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-panel-desktop-'));
+    const desktopFile = path.join(temporary, 'updater.desktop');
+    fs.writeFileSync(desktopFile, files.get(desktop));
+    const validation = childProcess.spawnSync('desktop-file-validate', [desktopFile], {encoding: 'utf8'});
+    fs.rmSync(temporary, {recursive: true, force: true});
+    assert.equal(validation.status, 0, validation.stderr);
+    extension._removeUpdateLauncher();
+    assert.equal(files.has(desktop), false);
+    extension._ensureUpdateLauncher();
+    assert.equal(files.has(desktop), true);
+});
+
+test('launcher migration removes only the identifiable old Quota Panel shortcut', () => {
+    const {extension, files} = launcherController();
+    const old = '/home/user/data/applications/codex-quota-update.desktop';
+    files.set(old, Buffer.from('[Desktop Entry]\nName=Atualizar Quota Panel\nExec=/bin/sh "/old/install-gui.sh"\nIcon=/old/quota-panel-color.svg\n'));
+    extension._ensureUpdateLauncher();
+    assert.equal(files.has(old), false);
+    files.set(old, Buffer.from('[Desktop Entry]\nName=Other app\nExec=other\n'));
+    extension._removeUpdateLauncher();
+    assert.equal(files.has(old), true);
+});
+
+test('launcher creation preserves an unrelated file with the same destination name', () => {
+    const {extension, files} = launcherController();
+    const desktop = '/home/user/data/applications/org.kassio8.QuotaPanel.Updater.desktop';
+    files.set(desktop, Buffer.from('[Desktop Entry]\nName=Other application\n'));
+    extension._ensureUpdateLauncher();
+    assert.equal(files.get(desktop).toString(), '[Desktop Entry]\nName=Other application\n');
+    extension._removeUpdateLauncher();
+    assert.equal(files.has(desktop), true);
 });

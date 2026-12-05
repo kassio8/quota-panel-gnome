@@ -31,9 +31,12 @@ class PackageTests(unittest.TestCase):
                     self.assertIn('LICENSE', names)
                     self.assertIn('reader.js', names)
                     self.assertIn('schemas/gschemas.compiled', names)
-                    self.assertFalse(any(n.endswith(('.py', '.desktop')) for n in names))
+                    self.assertFalse(any(n.endswith('.desktop') for n in names))
+                    self.assertEqual([n for n in names if n.endswith('.py')], ['updater.py'])
+                    self.assertIn('updater-ui.js', names)
                     self.assertNotIn('codex-path.txt', names)
                     self.assertNotIn('install.sh', names)
+                    self.assertIsNone(metadata['distribution-version'])
                     for icon in ('quota-panel-color.svg', 'quota-panel-symbolic.svg', 'quota-panel-terminal-symbolic.svg'):
                         self.assertIn(icon, names)
                     for name in names:
@@ -45,7 +48,7 @@ class PackageTests(unittest.TestCase):
                     subprocess.run(['glib-compile-schemas', '--strict', str(target / 'schemas')], check=True)
                     for file in target.glob('*.js'):
                         subprocess.run(['node', '--check', '--input-type=module' if family == 'modern'
-                            or file.name in ('reader.js', 'quota.js') else '--input-type=commonjs'],
+                            or file.name in ('reader.js', 'quota.js', 'updater-ui.js') else '--input-type=commonjs'],
                             input=file.read_text(), text=True, capture_output=True, check=True)
 
     def test_legacy_shared_module_exports_load_in_gjs(self):
@@ -102,6 +105,7 @@ print('legacy modules loaded');
                     metadata = json.loads(archive.read('metadata.json'))
                     self.assertEqual(metadata['shell-version'], [version])
                     self.assertNotIn('version', metadata)
+                    self.assertIsNone(metadata['distribution-version'])
                     source = archive.read('extension.js').decode()
                     self.assertEqual('function init(' in source, family == 'legacy')
 
@@ -113,3 +117,37 @@ print('legacy modules loaded');
             source = (target / 'extension.js').read_text()
             self.assertEqual('function init(' in source, version < 45)
             self.assertEqual('export default class' in source, version >= 45)
+
+    def test_versioned_build_records_semver_and_sha256_manifest(self):
+        output = self.output / 'versioned'
+        subprocess.run(['python3', str(ROOT / 'build.py'), '--output', str(output),
+                        '--version', '1.2.3'], check=True, capture_output=True, text=True)
+        lines = (output / 'SHA256SUMS').read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=output, check=True,
+                       capture_output=True, text=True)
+        for archive_path in output.glob('*.zip'):
+            with zipfile.ZipFile(archive_path) as archive:
+                metadata = json.loads(archive.read('metadata.json'))
+                self.assertEqual(metadata['distribution-version'], '1.2.3')
+        for invalid in ('01.2.3', '1.0.0-01', '1.0.0-'):
+            result = subprocess.run(['python3', str(ROOT / 'build.py'), '--output', str(self.output / 'invalid'),
+                                     '--version', invalid], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, invalid)
+
+    def test_versioned_release_build_declares_only_explicitly_tested_shells(self):
+        output = self.output / 'tested-targets'
+        subprocess.run(['python3', str(ROOT / 'build.py'), '--output', str(output),
+                        '--version', '2.0.0', '--tested-shell-versions', '44', '46'],
+                       check=True, capture_output=True, text=True)
+        expected = {'quota-panel-legacy.shell-extension.zip': ['44'],
+                    'quota-panel-modern.shell-extension.zip': ['46']}
+        for name, shells in expected.items():
+            with zipfile.ZipFile(output / name) as archive:
+                metadata = json.loads(archive.read('metadata.json'))
+                self.assertEqual(metadata['distribution-version'], '2.0.0')
+                self.assertEqual(metadata['shell-version'], shells)
+        self.assertEqual({path.name for path in output.glob('*.zip')}, set(expected))
+        no_version = subprocess.run(['python3', str(ROOT / 'build.py'), '--output', str(output / 'bad'),
+            '--tested-shell-versions', '46'], capture_output=True, text=True)
+        self.assertNotEqual(no_version.returncode, 0)
