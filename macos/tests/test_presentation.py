@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from quota_panel.presentation import duration_label, menu_items, reset_label, summary_label, window_label
+from quota_panel.presentation import checked_at_label, duration_label, menu_items, reset_label, summary_label, window_label
 
 
 class PresentationTests(unittest.TestCase):
@@ -35,3 +35,9 @@ class PresentationTests(unittest.TestCase):
         self.assertIn("5 h · 100% usado", texts)
         self.assertIn("Atualizado às 19:06", texts)
         self.assertEqual(menu_items(quota)[-1], {"text": "Sair", "type": "action"})
+
+    def test_invalid_checked_at_does_not_break_menu_rendering(self):
+        for value in (True, -1, 10 ** 1000, "bad"):
+            self.assertIsNone(checked_at_label(value))
+            items = menu_items({"status": "ok", "checkedAt": value, "buckets": []})
+            self.assertNotIn("Atualizado às", " ".join(item["text"] for item in items))

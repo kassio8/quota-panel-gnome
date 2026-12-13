@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import selectors
 import subprocess
 import time
@@ -13,6 +14,10 @@ from typing import Mapping, Optional, Sequence
 from .locator import child_environment
 
 MAX_RESPONSE_BYTES = 1024 * 1024
+
+
+class QueryCancelled(Exception):
+    """The owning application is shutting down this quota query."""
 
 
 def _number(value):
@@ -70,10 +75,12 @@ def _send(process, message):
     process.stdin.flush()
 
 
-def _response(process, request_id, deadline, pending):
+def _response(process, request_id, deadline, pending, cancel_event=None):
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise QueryCancelled("Quota query cancelled")
             if b"\n" in pending:
                 line, pending = pending.split(b"\n", 1)
                 if not line:
@@ -88,8 +95,11 @@ def _response(process, request_id, deadline, pending):
                     raise ValueError("Codex response has no result")
                 return message["result"], pending
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not selector.select(remaining):
+            if remaining <= 0:
                 raise TimeoutError("Codex did not answer in time")
+            wait_for = min(remaining, 0.1) if cancel_event is not None else remaining
+            if not selector.select(wait_for):
+                continue
             chunk = os.read(process.stdout.fileno(), 65536)
             if not chunk:
                 raise RuntimeError("Codex app server closed the connection")
@@ -98,18 +108,53 @@ def _response(process, request_id, deadline, pending):
                 raise ValueError("Codex response is too large")
 
 
-def read_quota(command: Sequence[str], env: Optional[Mapping[str, str]] = None, timeout_seconds=15):
+def _stop_process_group(process):
+    """Stop only the session/process group created for this query."""
+    process_group = process.pid  # start_new_session makes the child its leader.
+    try:
+        os.killpg(process_group, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        # Still reap the direct child; callers will not signal any unrelated PID.
+        if process.poll() is None:
+            process.terminate()
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process_group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        return
+    # A CLI may exit on TERM while a descendant remains in its private group.
+    try:
+        os.killpg(process_group, 0)
+    except ProcessLookupError:
+        return
+    try:
+        os.killpg(process_group, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def read_quota(command: Sequence[str], env: Optional[Mapping[str, str]] = None,
+               timeout_seconds=15, cancel_event=None):
     process = None
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise QueryCancelled("Quota query cancelled")
         process = subprocess.Popen(command, env=dict(env) if env is not None else None,
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
         deadline = time.monotonic() + timeout_seconds
         _send(process, {"id": 1, "method": "initialize", "params": {"clientInfo": {
             "name": "codex_macos_quota", "title": "Codex macOS Quota", "version": "0.1.0"}}})
-        _, pending = _response(process, 1, deadline, b"")
+        _, pending = _response(process, 1, deadline, b"", cancel_event)
         _send(process, {"method": "initialized", "params": {}})
         _send(process, {"id": 2, "method": "account/rateLimits/read"})
-        result, _ = _response(process, 2, deadline, pending)
+        result, _ = _response(process, 2, deadline, pending, cancel_event)
         return normalize_rate_limits(result, int(time.time()))
     finally:
         if process is not None:
@@ -117,23 +162,23 @@ def read_quota(command: Sequence[str], env: Optional[Mapping[str, str]] = None, 
                 process.stdin.close()
             except OSError:
                 pass
-            if process.poll() is None:
-                process.terminate()
+            _stop_process_group(process)
             try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-            process.stdout.close()
+                process.stdout.close()
+            except OSError:
+                pass
 
 
-def query_quota(binary: Optional[str], environ=None):
+def query_quota(binary: Optional[str], environ=None, cancel_event=None):
     if not binary:
         return {"status": "error", "message": "Codex CLI não encontrado; configure o caminho em config.json", "buckets": []}
     try:
-        return read_quota([binary, "app-server"], env=child_environment(binary, environ=environ))
+        return read_quota([binary, "app-server"], env=child_environment(binary, environ=environ),
+                          cancel_event=cancel_event)
     except TimeoutError:
         message = "Tempo esgotado ao consultar o Codex"
+    except QueryCancelled:
+        return {"status": "unavailable", "message": "Consulta encerrada.", "buckets": []}
     except (OSError, ValueError, RuntimeError) as error:
         message = "Entre na sua assinatura pelo Codex CLI" if "auth" in str(error).lower() else "Não foi possível ler a cota do Codex"
     return {"status": "error", "message": message, "buckets": []}

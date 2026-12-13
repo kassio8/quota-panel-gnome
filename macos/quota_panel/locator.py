@@ -17,6 +17,7 @@ import glob
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Tuple, Union
 
@@ -108,4 +109,33 @@ def child_environment(
         if part and part not in unique:
             unique.append(part)
     env["PATH"] = os.pathsep.join(unique)
+    # PyInstaller's macOS bootloader normally rewrites Mach-O load paths
+    # without changing DYLD_LIBRARY_PATH, but runtime hooks can alter it. Do
+    # not let an external Codex process resolve libraries from this app bundle.
+    frozen_root_value = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and frozen_root_value:
+        frozen_root = Path(frozen_root_value).resolve()
+        if frozen_root.exists():
+            for variable in (
+                "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
+                "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH",
+            ):
+                value = env.get(variable)
+                if value is None:
+                    continue
+                retained = []
+                for entry in value.split(os.pathsep):
+                    try:
+                        candidate = Path(entry).resolve() if entry else None
+                        belongs_to_bundle = (
+                            candidate is not None and candidate.is_relative_to(frozen_root)
+                        )
+                    except (OSError, RuntimeError):
+                        belongs_to_bundle = False
+                    if not belongs_to_bundle:
+                        retained.append(entry)
+                if retained:
+                    env[variable] = os.pathsep.join(retained)
+                else:
+                    env.pop(variable, None)
     return env

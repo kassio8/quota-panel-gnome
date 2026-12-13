@@ -1,22 +1,19 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -eu
-[ "$(uname)" = Darwin ] || { echo "macOS only" >&2; exit 1; }
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-APP="$HOME/Library/Application Support/QuotaPanel"
-VENV="$APP/venv"
-PLIST="$HOME/Library/LaunchAgents/io.github.kassio8.quota-panel.plist"
-mkdir -p "$APP" "$HOME/Library/Logs/QuotaPanel"
-python3 -m venv "$VENV"
-"$VENV/bin/python" -m pip install rumps==0.4.0
-rm -rf "$APP/quota_panel"
-cp -R "$ROOT/quota_panel" "$APP/quota_panel"
-CODEX=$(command -v codex || true)
-if [ -n "$CODEX" ]; then printf '%s\n' "$CODEX" > "$APP/codex-path.txt"; fi
-PYTHONPATH="$APP" "$VENV/bin/python" -c 'from quota_panel.config import ensure_config; ensure_config()'
-PLIST="$PLIST" PYTHON="$VENV/bin/python" APP="$APP" PYTHONPATH="$APP" "$VENV/bin/python" -c \
-  'from quota_panel.launchagent import write_plist; import os; write_plist(os.environ["PLIST"], os.environ["PYTHON"], app_dir=os.environ["APP"])'
-launchctl bootout "gui/$(id -u)/io.github.kassio8.quota-panel" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "Quota Panel instalado."
+if [ "$(uname)" != Darwin ]; then
+    echo "Este instalador só pode ser executado no macOS." >&2
+    exit 1
+fi
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || {
+    echo "Não foi possível localizar os arquivos do Quota Panel." >&2
+    exit 1
+}
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "Python 3 não foi encontrado. Nenhuma alteração foi feita." >&2
+    exit 1
+fi
+
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m quota_panel.installation install --source "$ROOT"

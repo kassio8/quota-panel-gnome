@@ -3,22 +3,63 @@ name: macOS
 
 on:
   push:
+    branches: [macos]
   pull_request:
+    branches: [macos]
+
+permissions:
+  contents: read
 
 jobs:
   test:
-    runs-on: macos-latest
+    name: Python ${{ matrix.python }} · ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+        python: ['3.9', '3.11', '3.12']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - run: python -m pip install rumps==0.4.0
-      - run: PYTHONPATH=macos python -m unittest discover -s macos/tests -v
-      - run: PYTHONPATH=macos python -c "import rumps, AppKit; import quota_panel.app"
-      - run: PYTHONPATH=macos python -c "from quota_panel.app import QuotaPanel; QuotaPanel()"
-      - run: PYTHONPATH=macos python -c "from quota_panel.launchagent import plist; import plistlib, pathlib; pathlib.Path('macos/test.plist').write_bytes(plistlib.dumps(plist('/tmp/python'))); plistlib.loads(pathlib.Path('macos/test.plist').read_bytes())"
-      - run: plutil -lint macos/test.plist
-      - run: rm macos/test.plist
-      - run: sh -n macos/install.sh
-      - run: sh -n macos/uninstall.sh
+          python-version: ${{ matrix.python }}
+      - name: Install macOS runtime dependencies in this runner
+        if: matrix.python != '3.9'
+        run: python -m pip install rumps==0.4.0
+      - name: Record runner and interpreter
+        run: |
+          uname -m
+          sw_vers -productVersion
+          python --version
+      - name: Run isolated Python suite
+        env:
+          PYTHONPATH: macos
+        run: python -m unittest discover -s macos/tests -v
+      - name: Smoke-test AppKit and rumps imports without opening UI
+        if: matrix.python != '3.9'
+        env:
+          PYTHONPATH: macos
+        run: python -c "import rumps, AppKit, Foundation; import quota_panel.app"
+      - name: Validate generated plist without registering a LaunchAgent
+        env:
+          PYTHONPATH: macos
+        run: |
+          tempdir=$(mktemp -d)
+          trap 'rm -rf "$tempdir"' EXIT
+          python - "$tempdir/quota-panel.plist" <<'PY'
+          import plistlib
+          import sys
+          from pathlib import Path
+          from quota_panel.launchagent import plist
+
+          target = Path(sys.argv[1])
+          target.write_bytes(plistlib.dumps(plist("/tmp/quota-panel-venv/bin/python")))
+          plistlib.loads(target.read_bytes())
+          PY
+          plutil -lint "$tempdir/quota-panel.plist"
+      - name: Check shell script syntax
+        run: |
+          sh -n macos/install.sh
+          sh -n macos/uninstall.sh

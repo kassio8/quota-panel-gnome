@@ -25,6 +25,15 @@ def reset_label(timestamp):
     return f"Renova em {date.strftime('%d/%m/%Y, %H:%M')}"
 
 
+def checked_at_label(timestamp):
+    if not isinstance(timestamp, int) or isinstance(timestamp, bool) or timestamp <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(timestamp).astimezone().strftime("%H:%M")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def window_label(window):
     used = window.get("usedPercent")
     used_text = f"{used}% usado" if isinstance(used, (int, float)) and not isinstance(used, bool) else "uso indisponível"
@@ -33,18 +42,23 @@ def window_label(window):
 
 def summary_label(quota):
     if quota.get("status") != "ok":
-        return "—"
+        return "SIM · —" if quota.get("simulation") else "—"
     buckets = quota.get("buckets") or []
     bucket = next((item for item in buckets if item.get("id") == "codex"), buckets[0] if buckets else None)
     session = next((item for item in (bucket or {}).get("windows", []) if item.get("durationMinutes") == 300), None)
     used = (session or {}).get("usedPercent")
-    return f"{used}%" if isinstance(used, (int, float)) and not isinstance(used, bool) else "—"
+    value = f"{used}%" if isinstance(used, (int, float)) and not isinstance(used, bool) else "—"
+    return f"SIM · {value}" if quota.get("simulation") else value
 
 
 def menu_items(quota) -> list[dict[str, Any]]:
     items = []
+    if quota.get("simulation"):
+        items.append({"text": "DADOS SIMULADOS", "type": "line"})
     if quota.get("status") == "error":
         items.append({"text": quota.get("message", "Cota indisponível"), "type": "line"})
+    elif quota.get("status") == "loading":
+        items.append({"text": quota.get("message", "Carregando…"), "type": "line"})
     else:
         if quota.get("ordinaryUsageAllowed") is False:
             items.append({"text": "Uso incluído indisponível nesta conta", "type": "line"})
@@ -58,12 +72,16 @@ def menu_items(quota) -> list[dict[str, Any]]:
             for window in windows:
                 items.append({"text": window_label(window), "type": "line"})
                 items.append({"text": reset_label(window.get("resetsAt")), "type": "line"})
-        checked = quota.get("checkedAt")
-        if isinstance(checked, int) and not isinstance(checked, bool):
+        checked = checked_at_label(quota.get("checkedAt"))
+        if checked is not None:
             items.append({"text": "", "type": "separator"})
-            items.append({"text": f"Atualizado às {datetime.fromtimestamp(checked).astimezone().strftime('%H:%M')}", "type": "line"})
+            items.append({"text": f"Atualizado às {checked}", "type": "line"})
     items.extend(({"text": "", "type": "separator"}, {"text": "Atualizar agora", "type": "action"},
-                  {"text": "Configurações…", "type": "action"}, {"text": "Sair", "type": "action"}))
+                  {"text": "Configurações…", "type": "action"}))
+    if quota.get("simulation"):
+        items.extend(({"text": "Simular carregamento", "type": "action"},
+                      {"text": "Simular falha", "type": "action"}))
+    items.append({"text": "Sair", "type": "action"})
     return items
 
 

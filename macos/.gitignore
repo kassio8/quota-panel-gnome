@@ -1,0 +1,2 @@
+# Build-only output. Keep rules scoped to the macOS implementation.
+/dist/

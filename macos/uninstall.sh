@@ -1,10 +1,19 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -eu
-[ "$(uname)" = Darwin ] || { echo "macOS only" >&2; exit 1; }
-APP="$HOME/Library/Application Support/QuotaPanel"
-PLIST="$HOME/Library/LaunchAgents/io.github.kassio8.quota-panel.plist"
-launchctl bootout "gui/$(id -u)/io.github.kassio8.quota-panel" 2>/dev/null || true
-rm -f "$PLIST"
-rm -rf "$APP/venv" "$APP/quota_panel" "$APP/codex-path.txt"
-echo "Código removido; config.json foi preservado em: $APP/config.json"
+
+if [ "$(uname)" != Darwin ]; then
+    echo "Este desinstalador só pode ser executado no macOS." >&2
+    exit 1
+fi
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || {
+    echo "Não foi possível localizar os arquivos do Quota Panel." >&2
+    exit 1
+}
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "Python 3 não foi encontrado. Nenhuma alteração foi feita." >&2
+    exit 1
+fi
+
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m quota_panel.installation uninstall "$@"

@@ -1,0 +1,24 @@
+Quota Panel macOS — avisos de dependências incorporadas
+
+Quota Panel
+Copyright (C) 2026 kassio8
+Licenciado sob GNU GPL versão 2 ou, a critério do destinatário, qualquer versão posterior.
+O texto integral está no arquivo LICENSE incluído neste aplicativo.
+
+rumps 0.4.0
+Licença BSD modificada. Copyright Jared Suttles.
+O texto integral da licença acompanha a distribuição original do rumps:
+https://github.com/jaredks/rumps/blob/master/LICENSE
+
+PyObjC 13.1 (pyobjc-core e pyobjc-framework-Cocoa)
+Licença MIT. Copyright Ronald Oussoren e contribuidores.
+O texto integral da licença acompanha a distribuição original do PyObjC:
+https://github.com/ronaldoussoren/pyobjc/blob/master/LICENSE.txt
+
+PyInstaller 6.22.3
+Licença GPL-2.0-or-later com exceção do bootloader; a exceção permite distribuir
+os aplicativos congelados sob os termos aplicáveis às dependências do aplicativo.
+https://pyinstaller.org/en/stable/license.html
+
+Este aviso resume as licenças; consulte os textos integrais dos projetos antes
+de qualquer distribuição pública e confirme a lista final de dependências.

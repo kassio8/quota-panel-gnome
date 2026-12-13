@@ -1,0 +1,128 @@
+name: Experimental macOS app bundle
+
+on:
+  push:
+    branches: [macos]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Check package trigger
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      package: ${{ steps.check.outputs.package }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check branch, event, and exact commit marker
+        id: check
+        run: python macos/build/package_gate.py
+
+  package:
+    needs: gate
+    if: needs.gate.outputs.package == 'true'
+    name: .app · ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm native build architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          uname -m
+          python --version
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+      - name: Install pinned build and runtime dependencies on this runner
+        run: python -m pip install --disable-pip-version-check -r macos/requirements-build.txt
+      - name: Run macOS Python suite before building
+        env:
+          PYTHONPATH: macos
+        run: python -m unittest discover -s macos/tests -v
+      - name: Check source and shell syntax
+        run: |
+          python - <<'PY'
+          import ast
+          from pathlib import Path
+          for path in [*Path("macos/quota_panel").glob("*.py"), *Path("macos/build").glob("*.py")]:
+              ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+          PY
+          sh -n macos/install.sh
+          sh -n macos/uninstall.sh
+      - name: Build the native app bundle
+        run: python macos/build/build_app.py --arch "${{ matrix.arch }}"
+      - name: Validate the bundle, signature, architecture, and startup
+        env:
+          APP_BUNDLE: macos/dist/${{ matrix.arch }}/Quota Panel.app
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          plutil -lint "$APP_BUNDLE/Contents/Info.plist"
+          python macos/build/validate_bundle.py --bundle "$APP_BUNDLE" --arch "$EXPECTED_ARCH"
+          codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+          signature_info="$RUNNER_TEMP/quota-panel-signature.txt"
+          codesign --display --verbose=4 "$APP_BUNDLE" 2> "$signature_info"
+          grep -Fx 'Signature=adhoc' "$signature_info"
+          (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$APP_BUNDLE/Contents/MacOS/Quota Panel" --smoke-test)
+      - name: Confirm ZIP structure and calculate SHA-256
+        env:
+          ARTIFACT_DIR: macos/dist/${{ matrix.arch }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          archive_name="Quota-Panel-macOS-$EXPECTED_ARCH.zip"
+          checksum_name="$archive_name.sha256"
+          archive="$ARTIFACT_DIR/$archive_name"
+          test -s "$archive"
+          extracted="$RUNNER_TEMP/quota-panel-archive-check"
+          mkdir "$extracted"
+          ditto -x -k "$archive" "$extracted"
+          codesign --verify --deep --strict "$extracted/Quota Panel.app"
+          python - "$ARTIFACT_DIR/Quota Panel.app" "$extracted/Quota Panel.app" <<'PY'
+          import os
+          import stat
+          import sys
+          from pathlib import Path
+
+          original, restored = map(Path, sys.argv[1:])
+          assert restored.is_dir(), "bundle não foi restaurado do ZIP"
+          for current, dirs, files in os.walk(original, followlinks=False):
+              current = Path(current)
+              relative = current.relative_to(original)
+              counterpart = restored / relative
+              assert stat.S_IMODE(current.stat().st_mode) == stat.S_IMODE(counterpart.stat().st_mode)
+              for name in dirs + files:
+                  source = current / name
+                  target = counterpart / name
+                  assert source.is_symlink() == target.is_symlink(), f"tipo de caminho diferente: {source}"
+                  if source.is_symlink():
+                      assert os.readlink(source) == os.readlink(target), f"link diferente: {source}"
+                  elif source.is_file():
+                      assert stat.S_IMODE(source.stat().st_mode) == stat.S_IMODE(target.stat().st_mode)
+          PY
+          (
+            cd "$ARTIFACT_DIR"
+            shasum -a 256 "$archive_name" > "$checksum_name"
+            shasum -a 256 -c "$checksum_name"
+          )
+          cat "$ARTIFACT_DIR/$checksum_name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quota-panel-macos-${{ matrix.arch }}
+          path: |
+            macos/dist/${{ matrix.arch }}/Quota-Panel-macOS-${{ matrix.arch }}.zip
+            macos/dist/${{ matrix.arch }}/Quota-Panel-macOS-${{ matrix.arch }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
