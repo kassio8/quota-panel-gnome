@@ -161,15 +161,14 @@ class InstallationManager:
     def _lock(self):
         _ensure_user_path(self.app_dir, self.home, create=True, uid=self.uid)
         lock_path = self.app_dir / ".installation.lock"
-        if _require_regular_file(lock_path, uid=self.uid):
-            flags = os.O_RDWR
-        else:
-            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
         descriptor = None
         try:
-            descriptor = os.open(lock_path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != self.uid or info.st_nlink != 1:
+                raise InstallationError("O bloqueio de instalação é inválido.")
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-        except OSError as error:
+        except (OSError, InstallationError) as error:
             if descriptor is not None:
                 os.close(descriptor)
             raise InstallationError(f"Não foi possível obter o bloqueio de instalação: {error}") from error
@@ -193,7 +192,8 @@ class InstallationManager:
         source = self.source / "quota_panel"
         if source.is_symlink() or not source.is_dir():
             raise InstallationError(f"Código-fonte macOS ausente ou inseguro: {source}")
-        shutil.copytree(source, target / "quota_panel", symlinks=False)
+        shutil.copytree(source, target / "quota_panel", symlinks=False,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         missing = [name for name in MANAGED_MODULES if not (target / "quota_panel" / name).is_file()]
         if missing:
             raise InstallationError(f"Módulos necessários ausentes: {', '.join(missing)}")
@@ -241,7 +241,6 @@ class InstallationManager:
             raise InstallationError("Os caminhos de log declarados no plist são inesperados.")
 
     def _prepare(self, release):
-        release.mkdir(mode=0o700)
         marker_data = {"label": LABEL, "release": release.name, "files": []}
         (release / ".quota-panel-install").write_text(json.dumps(marker_data), encoding="utf-8")
         self.venv_builder(release / "venv")
@@ -307,6 +306,8 @@ class InstallationManager:
             raise InstallationError("Diretório-fonte inválido.")
         descriptor = self._lock()
         release = self.versions_dir / uuid.uuid4().hex
+        release_created = False
+        release_identity = None
         old_plist = None
         old_loaded = False
         transition_started = False
@@ -335,6 +336,10 @@ class InstallationManager:
                 raise InstallationError(
                     "Há um LaunchAgent do Quota Panel carregado sem plist recuperável; instalação interrompida."
                 )
+            release.mkdir(mode=0o700)
+            release_created = True
+            info = release.lstat()
+            release_identity = (info.st_dev, info.st_ino)
             python, _env = self._prepare(release)
             plist_bytes = plistlib.dumps(make_plist(str(python), self.logs_dir, release))
             transition_started = True
@@ -358,33 +363,78 @@ class InstallationManager:
             plist_swapped = True
             self._atomic_bytes(self.plist_path, plist_bytes)
             self.agent.bootstrap(self.plist_path)
+            # Registration is not evidence of healthy startup. No historical
+            # release has a verified health or obsolescence record, so retain
+            # every candidate that might be needed for recovery. The rollback
+            # and explicit uninstall paths still remove proven safe targets.
+            try:
+                self._report_retained_releases(release)
+            except OSError as error:
+                print(f"Quota Panel: versão registrada; não foi possível listar versões preservadas: {error}", file=sys.stderr)
             return release
         except Exception as error:
             recovery_error = None
+            # A candidate never published by a plist cannot be started by
+            # this operation. Once exposed, prove it is inactive before removal.
+            safe_to_remove = not plist_swapped
+            restore_agent = False
             if transition_started:
                 try:
                     currently_loaded = self.agent.loaded()
                     if currently_loaded and plist_swapped:
                         self.agent.bootout_if_loaded()
                     if plist_swapped:
+                        self._wait_for_installed_app_exit()
                         if old_plist is None:
                             self.plist_path.unlink(missing_ok=True)
                         else:
                             self._atomic_bytes(self.plist_path, old_plist)
+                        # Agent absence and process exit precede any removal.
+                        safe_to_remove = not self.agent.loaded()
                     if codex_path_updated:
                         if old_codex_path is None:
                             self.codex_path_file.unlink(missing_ok=True)
                         else:
                             self._atomic_bytes(self.codex_path_file, old_codex_path)
-                    if old_loaded and safe_to_restore_agent and (old_agent_stopped or not currently_loaded):
-                        self.agent.bootstrap(self.plist_path)
+                    restore_agent = old_loaded and (old_agent_stopped or not currently_loaded)
+                    if restore_agent and not safe_to_restore_agent:
+                        raise InstallationError("A instância anterior não foi confirmada como encerrada.")
                 except Exception as recovery:
                     recovery_error = recovery
-            if release.exists() and not release.is_symlink():
+                    if plist_swapped:
+                        safe_to_remove = False
+                    restore_agent = False
+            if release_created:
                 try:
-                    shutil.rmtree(release)
-                except OSError as cleanup:
-                    recovery_error = recovery_error or cleanup
+                    info = release.lstat()
+                    same_directory = (stat.S_ISDIR(info.st_mode) and info.st_uid == self.uid
+                                      and (info.st_dev, info.st_ino) == release_identity)
+                except OSError:
+                    same_directory = False
+                if safe_to_remove and same_directory:
+                    try:
+                        if plist_swapped:
+                            leftovers = self._remove_owned_release(release)
+                            if leftovers:
+                                raise InstallationError(f"Resíduos da versão candidata preservados: {release}")
+                        else:
+                            # This private directory was created by this
+                            # operation and never exposed to launchd.
+                            shutil.rmtree(release)
+                    except (OSError, InstallationError) as cleanup:
+                        recovery_error = recovery_error or cleanup
+                else:
+                    recovery_error = recovery_error or InstallationError(
+                        f"Estado da versão candidata não confirmado; preservada em {release}.")
+            if restore_agent:
+                try:
+                    # All destructive work is complete. An older installation
+                    # may not yet implement the shared startup gate.
+                    if instance_guard is not None:
+                        instance_guard.release()
+                    self.agent.bootstrap(self.plist_path)
+                except Exception as recovery:
+                    recovery_error = recovery_error or recovery
             detail = f"Instalação não concluída: {error}"
             if recovery_error:
                 detail += f". A recuperação não foi confirmada: {recovery_error}"
@@ -395,60 +445,160 @@ class InstallationManager:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
 
-    def _owned_release(self, release):
-        if release.is_symlink() or not release.is_dir():
-            return False
-        marker = release / ".quota-panel-install"
-        if marker.is_symlink() or not marker.is_file():
-            return False
+    def _report_retained_releases(self, active):
+        preserved = sorted(str(release) for release in self.versions_dir.iterdir() if release != active)
+        if preserved:
+            print("Quota Panel: versões antigas ou resíduos preservados para recuperação: "
+                  + ", ".join(preserved), file=sys.stderr)
+
+    def _open_owned_directory(self, path):
+        """Open a directory below home without traversing intermediate links."""
+        relative = path.relative_to(self.home)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        descriptor = os.open(self.home, flags)
         try:
-            data = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        return (data.get("label") == LABEL and data.get("release") == release.name
-                and isinstance(data.get("files"), list))
+            if os.fstat(descriptor).st_uid != self.uid:
+                raise InstallationError("Diretório pessoal pertence a outro usuário.")
+            for name in relative.parts:
+                child = os.open(name, flags, dir_fd=descriptor)
+                os.close(descriptor)
+                descriptor = child
+                if os.fstat(descriptor).st_uid != self.uid:
+                    raise InstallationError(f"Diretório não pertence ao usuário: {path}")
+            return descriptor
+        except BaseException:
+            os.close(descriptor)
+            raise
 
     def _remove_owned_release(self, release):
-        if not self._owned_release(release):
+        if release.parent != self.versions_dir or not re.fullmatch(r"[0-9a-f]{32}", release.name):
             return [str(release)]
-        _require_directory(release, uid=self.uid)
-        unknown = []
-        data = json.loads((release / ".quota-panel-install").read_text(encoding="utf-8"))
-        entries = []
-        for relative in data["files"]:
-            relative_path = PurePosixPath(relative)
-            if relative_path.is_absolute() or ".." in relative_path.parts:
-                unknown.append(str(release / relative))
-                continue
-            entries.append(release.joinpath(*relative_path.parts))
-        for item in sorted(entries, key=lambda entry: len(entry.parts), reverse=True):
-            try:
-                info = item.lstat()
-            except FileNotFoundError:
-                continue
-            if info.st_uid != self.uid:
-                unknown.append(str(item))
-            elif stat.S_ISDIR(info.st_mode):
-                try:
-                    item.rmdir()
-                except OSError:
-                    unknown.append(str(item))
-            elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                item.unlink()
-            else:
-                unknown.append(str(item))
-        marker = release / ".quota-panel-install"
-        if _require_regular_file(marker, uid=self.uid):
-            marker.unlink()
+        marker_name = ".quota-panel-install"
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent_fd = root_fd = None
         try:
-            release.rmdir()
-        except OSError:
-            unknown.append(str(release))
-        return unknown
+            try:
+                parent_fd = self._open_owned_directory(release.parent)
+                root_fd = os.open(release.name, flags, dir_fd=parent_fd)
+                if os.fstat(root_fd).st_uid != self.uid:
+                    return [str(release)]
+                marker_fd = os.open(marker_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+                with os.fdopen(marker_fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != self.uid:
+                        return [str(release)]
+                    marker_bytes = stream.read()
+            except (OSError, InstallationError):
+                return [str(release)]
+            try:
+                data = json.loads(marker_bytes)
+                if (not isinstance(data, dict) or data.get("label") != LABEL
+                        or data.get("release") != release.name or not isinstance(data.get("files"), list)):
+                    return [str(release)]
+            except (ValueError, UnicodeError):
+                return [str(release)]
+            entries = set()
+            dirs = set()
+            sources = {}
+            for relative in data["files"]:
+                if not isinstance(relative, str) or "\x00" in relative:
+                    return [str(release)]
+                path = PurePosixPath(relative)
+                if path.is_absolute() or ".." in path.parts or not path.parts or marker_name in path.parts:
+                    return [str(release)]
+                parts = path.parts
+                entries.add(parts)
+                dirs.update(parts[:i] for i in range(1, len(parts)))
+                if path.suffix == ".py":
+                    sources.setdefault(parts[:-1], set()).add(path.stem)
+
+            def generated_cache(parts):
+                parent, name = parts[:-1], parts[-1]
+                if name == "__pycache__" and parent in sources:
+                    return True
+                if parent and parent[-1] == "__pycache__":
+                    return any(re.fullmatch(re.escape(stem) + r"\.cpython-\d+(?:\.opt-\d+)?\.pyc", name)
+                               for stem in sources.get(parent[:-1], ()))
+                return name.endswith(".pyc") and name[:-4] in sources.get(parent, ())
+
+            unknown = []
+
+            def clean(descriptor, prefix=()):
+                for name in os.listdir(descriptor):
+                    if not prefix and name == marker_name:
+                        continue
+                    parts = (*prefix, name)
+                    path = release.joinpath(*parts)
+                    if parts not in entries and parts not in dirs and not generated_cache(parts):
+                        unknown.append(str(path))
+                        continue
+                    try:
+                        info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if info.st_uid != self.uid:
+                        unknown.append(str(path))
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        # Open every intermediate directory without following
+                        # links, and perform children operations relative to it.
+                        if parts not in entries and parts not in dirs and name != "__pycache__":
+                            unknown.append(str(path))
+                            continue
+                        try:
+                            child_fd = os.open(name, flags, dir_fd=descriptor)
+                        except OSError:
+                            unknown.append(str(path))
+                            continue
+                        try:
+                            child_info = os.fstat(child_fd)
+                            if child_info.st_uid != self.uid or (child_info.st_dev, child_info.st_ino) != (info.st_dev, info.st_ino):
+                                unknown.append(str(path))
+                                continue
+                            clean(child_fd, parts)
+                        finally:
+                            os.close(child_fd)
+                        try:
+                            os.rmdir(name, dir_fd=descriptor)
+                        except OSError:
+                            unknown.append(str(path))
+                    elif stat.S_ISREG(info.st_mode) and parts not in dirs and name != "__pycache__":
+                        os.unlink(name, dir_fd=descriptor)
+                    elif stat.S_ISLNK(info.st_mode) and parts in entries and parts not in dirs and name != "__pycache__":
+                        # Only a manifested leaf link (e.g. venv/bin/python)
+                        # is removed; no target is opened or traversed.
+                        os.unlink(name, dir_fd=descriptor)
+                    else:
+                        unknown.append(str(path))
+
+            clean(root_fd)
+            if unknown or set(os.listdir(root_fd)) != {marker_name}:
+                return sorted(set(unknown + [str(release)]))
+            # Keep ownership metadata until every other entry is gone. If
+            # removing the now-empty release fails, restore the marker.
+            root_info = os.fstat(root_fd)
+            path_info = os.stat(release.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (root_info.st_dev, root_info.st_ino) != (path_info.st_dev, path_info.st_ino):
+                return [str(release)]
+            os.unlink(marker_name, dir_fd=root_fd)
+            try:
+                os.rmdir(release.name, dir_fd=parent_fd)
+            except OSError:
+                marker_fd = os.open(marker_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                    0o600, dir_fd=root_fd)
+                with os.fdopen(marker_fd, "wb") as stream:
+                    stream.write(marker_bytes)
+                return [str(release)]
+            return []
+        finally:
+            if root_fd is not None:
+                os.close(root_fd)
+            if parent_fd is not None:
+                os.close(parent_fd)
 
     def _preflight_uninstall(self, purge):
         if self.app_dir.exists() or self.app_dir.is_symlink():
-            _require_directory(self.app_dir, uid=self.uid)
+            _ensure_user_path(self.app_dir, self.home, uid=self.uid)
             for name in ("venv", "quota_panel"):
                 path = self.app_dir / name
                 if path.exists() or path.is_symlink():
@@ -459,7 +609,7 @@ class InstallationManager:
             if versions.exists() or versions.is_symlink():
                 _require_directory(versions, uid=self.uid)
         if purge and (self.logs_dir.exists() or self.logs_dir.is_symlink()):
-            _require_directory(self.logs_dir, uid=self.uid)
+            _ensure_user_path(self.logs_dir, self.home, uid=self.uid)
             for name in PURGE_LOGS:
                 _require_regular_file(self.logs_dir / name, uid=self.uid)
 
@@ -470,10 +620,12 @@ class InstallationManager:
             raise InstallationError("Python 3.9 ou superior é necessário.")
         if purge and not confirmed:
             raise InstallationError("A remoção completa exige confirmação explícita.")
-        if not self.app_dir.exists() and not self.plist_path.exists():
+        if (not self.app_dir.exists() and not self.app_dir.is_symlink()
+                and not self.plist_path.exists() and not self.plist_path.is_symlink()
+                and not (purge and (self.logs_dir.exists() or self.logs_dir.is_symlink()))):
             return []
         if self.plist_dir.exists() or self.plist_dir.is_symlink():
-            _require_directory(self.plist_dir, uid=self.uid)
+            _ensure_user_path(self.plist_dir, self.home, uid=self.uid)
         if _require_regular_file(self.plist_path, uid=self.uid):
             try:
                 initial_plist = plistlib.loads(self.plist_path.read_bytes())
@@ -486,7 +638,7 @@ class InstallationManager:
         preserved = []
         try:
             if self.plist_dir.exists() or self.plist_dir.is_symlink():
-                _require_directory(self.plist_dir, create=False, uid=self.uid)
+                _ensure_user_path(self.plist_dir, self.home, uid=self.uid)
             if _require_regular_file(self.plist_path, uid=self.uid):
                 try:
                     data = plistlib.loads(self.plist_path.read_bytes())
@@ -519,7 +671,7 @@ class InstallationManager:
                     except InstallationError:
                         preserved.append(str(path))
                     else:
-                        if name == "venv" or self._legacy_package_is_known(path):
+                        if name == "quota_panel" and self._legacy_package_is_known(path):
                             shutil.rmtree(path)
                         else:
                             preserved.append(str(path))
@@ -533,7 +685,7 @@ class InstallationManager:
                     if _require_regular_file(path, uid=self.uid):
                         path.unlink()
                 if self.logs_dir.exists():
-                    _require_directory(self.logs_dir, uid=self.uid)
+                    _ensure_user_path(self.logs_dir, self.home, uid=self.uid)
                     for name in PURGE_LOGS:
                         path = self.logs_dir / name
                         if _require_regular_file(path, uid=self.uid):
@@ -560,16 +712,28 @@ class InstallationManager:
 
     @staticmethod
     def _legacy_package_is_known(path):
+        # Legacy venv has no manifest; never claim ownership of unknown data
+        # within it. The old package can be removed only if fully recognized.
         if path.is_symlink() or not path.is_dir():
             return False
-        allowed = set(MANAGED_MODULES) | {"__pycache__"}
+        sources = {Path(name).stem for name in MANAGED_MODULES}
         for root, dirs, files in os.walk(path, followlinks=False):
+            parent = Path(root)
             for directory in dirs:
-                child = Path(root) / directory
-                if child.is_symlink() or directory not in allowed:
+                child = parent / directory
+                if (child.is_symlink() or parent != path or directory != "__pycache__"
+                        or child.lstat().st_uid != os.getuid()):
                     return False
             for filename in files:
-                if filename not in allowed and not filename.endswith(".pyc"):
+                child = parent / filename
+                info = child.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    return False
+                if parent == path:
+                    if filename not in MANAGED_MODULES and not (filename.endswith(".pyc") and filename[:-4] in sources):
+                        return False
+                elif not any(re.fullmatch(re.escape(stem) + r"\.cpython-\d+(?:\.opt-\d+)?\.pyc", filename)
+                             for stem in sources):
                     return False
         return True
 
@@ -597,12 +761,19 @@ def main(argv=None):
                 print("Desinstalação cancelada; nenhuma alteração foi feita.")
                 return 0
             preserved = manager.uninstall(purge=args.purge, confirmed=args.purge)
-            print("Quota Panel desinstalado. Configurações e logs foram preservados." if not args.purge
-                  else "Quota Panel removido completamente.")
-            if preserved:
-                print("Itens preservados por não serem reconhecidos com segurança:")
-                for item in preserved:
+            expected = {manager.app_dir, manager.app_dir / ".instance.lock", manager.app_dir / ".installation.lock"}
+            if not args.purge:
+                expected.add(manager.app_dir / "config.json")
+            unexpected = [item for item in preserved if Path(item) not in expected]
+            if unexpected:
+                print("Desinstalação incompleta: itens foram preservados por segurança:")
+                for item in unexpected:
                     print(f"- {item}")
+            else:
+                print("Quota Panel desinstalado. Configurações e logs foram preservados." if not args.purge
+                      else "Quota Panel removido; bloqueios de segurança, quando presentes, são preservados.")
+            if unexpected:
+                return 1
         return 0
     except InstallationError as error:
         print(f"Quota Panel: {error}", file=sys.stderr)

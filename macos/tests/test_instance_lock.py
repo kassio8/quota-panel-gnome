@@ -66,5 +66,25 @@ class InstanceLockTests(unittest.TestCase):
             self.assertEqual(external.stat().st_mode & 0o777, 0o644)
 
 
+    def test_installation_timeout_is_failure_not_duplicate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            installer = InstanceLock(home, installation=True)
+            startup = InstanceLock(home)
+            self.assertTrue(installer.acquire())
+            try:
+                with self.assertRaisesRegex(InstanceLockError, "Instalação ou remoção em andamento"):
+                    startup.acquire_for_startup(installation_timeout=0)
+                self.assertFalse(startup.acquired)
+            finally:
+                installer.release()
+            self.assertTrue(startup.acquire_for_startup(installation_timeout=0))
+            try:
+                duplicate = InstanceLock(home)
+                self.assertFalse(duplicate.acquire_for_startup(installation_timeout=0, timeout=0))
+            finally:
+                startup.release()
+
+
 if __name__ == "__main__":
     unittest.main()

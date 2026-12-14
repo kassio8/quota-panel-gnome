@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import os
 import json
+import contextlib
+import io
 import signal
 import sys
 import subprocess
@@ -13,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from quota_panel.quota_core import QueryCancelled, normalize_rate_limits, query_quota, read_quota
+from quota_panel.quota_core import QueryCancelled, normalize_rate_limits, query_quota, read_quota, _stop_process_group
 
 
 class QuotaCoreTests(unittest.TestCase):
@@ -187,6 +189,19 @@ time.sleep(60)
                 finally:
                     cancelled.set()
                     worker.join(timeout=5)
+
+    def test_wait_after_sigkill_uses_timed_checks_until_child_is_reaped(self):
+        process = mock.Mock(spec=subprocess.Popen)
+        process.pid = 12345  # simulated only; killpg is patched, never signals a PID
+        timeout = subprocess.TimeoutExpired("owned child", 1)
+        process.wait.side_effect = [timeout, timeout, 0]
+        with mock.patch("quota_panel.quota_core.os.killpg") as killpg, \
+             contextlib.redirect_stderr(io.StringIO()) as errors:
+            _stop_process_group(process)
+        self.assertEqual(process.wait.call_args_list, [mock.call(timeout=1)] * 3)
+        self.assertEqual(killpg.call_args_list, [mock.call(process.pid, signal.SIGTERM),
+                                                 mock.call(process.pid, signal.SIGKILL)])
+        self.assertIn("aguardando", errors.getvalue().lower())
 
     @staticmethod
     def _capture_cancel(outcome, command, cancelled):

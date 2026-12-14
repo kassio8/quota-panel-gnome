@@ -205,7 +205,7 @@ class TemporaryModeTests(unittest.TestCase):
                     pass
 
             with mock.patch("quota_panel.temporary_runner.sys.stderr") as stderr:
-                self.assertEqual(run_temporary(app_factory=FakeApp, session_factory=BrokenCleanupSession), 0)
+                self.assertEqual(run_temporary(app_factory=FakeApp, session_factory=BrokenCleanupSession), 1)
             self.assertEqual(sentinel.read_text(), "keep")
             stderr.write.assert_called()
 

@@ -134,6 +134,16 @@ class BundleBuildTests(unittest.TestCase):
         self.assertIn('shasum -a 256 -c "$checksum_name"', workflow)
         self.assertIn("retention-days: 14", workflow)
 
+    def test_native_menu_is_enabled_in_ci_only_with_graphical_dependencies(self):
+        workflows = ROOT.parent / ".github" / "workflows"
+        test_workflow = (workflows / "macos.yml").read_text()
+        package_workflow = (workflows / "macos-package.yml").read_text()
+        self.assertIn("runner: [macos-15, macos-15-intel]", test_workflow)
+        self.assertIn("python: ['3.9', '3.11', '3.12']", test_workflow)
+        self.assertIn("if: matrix.python != '3.9'\n        run: python -m pip install rumps==0.4.0", test_workflow)
+        self.assertIn("QUOTA_PANEL_NATIVE_MENU_TEST: ${{ matrix.python != '3.9' && '1' || '0' }}\n        run: python -m unittest discover -s macos/tests -v", test_workflow)
+        self.assertIn("QUOTA_PANEL_NATIVE_MENU_TEST: '1'\n        run: python -m unittest discover -s macos/tests -v", package_workflow)
+
     def test_build_requirements_are_pinned_for_runtime_and_freezer(self):
         requirements = (ROOT / "requirements-build.txt").read_text(encoding="utf-8")
         for line in (

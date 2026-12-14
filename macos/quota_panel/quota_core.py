@@ -8,6 +8,7 @@ import os
 import signal
 import selectors
 import subprocess
+import sys
 import time
 from typing import Mapping, Optional, Sequence
 
@@ -126,8 +127,18 @@ def _stop_process_group(process):
             os.killpg(process_group, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        process.wait()
-        return
+        # SIGKILL is not a guarantee that a process stuck in the kernel
+        # has exited. Keep the owning worker alive until reaping succeeds;
+        # check at bounded intervals and report a prolonged wait once.
+        warned = False
+        while True:
+            try:
+                process.wait(timeout=1)
+                return
+            except subprocess.TimeoutExpired:
+                if not warned:
+                    print("Quota Panel: aguardando o encerramento do processo próprio após SIGKILL.", file=sys.stderr)
+                    warned = True
     # A CLI may exit on TERM while a descendant remains in its private group.
     try:
         os.killpg(process_group, 0)

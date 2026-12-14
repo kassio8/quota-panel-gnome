@@ -11,6 +11,10 @@ import tempfile
 from pathlib import Path
 
 
+class TemporaryCleanupRefused(RuntimeError):
+    """Ownership could not be confirmed; do not automatically retry removal."""
+
+
 class TemporarySession:
     MARKER = ".quota-panel-temporary-session"
 
@@ -46,33 +50,33 @@ class TemporarySession:
             self._cleaned = True
             return
         if not stat.S_ISDIR(root_info.st_mode):
-            raise RuntimeError("O diretório temporário foi substituído; a limpeza foi interrompida por segurança.")
+            raise TemporaryCleanupRefused("O diretório temporário foi substituído; a limpeza foi interrompida por segurança.")
         if root_info.st_uid != os.getuid() or stat.S_IMODE(root_info.st_mode) & 0o077:
-            raise RuntimeError("O diretório temporário não tem propriedade ou permissões privadas esperadas.")
+            raise TemporaryCleanupRefused("O diretório temporário não tem propriedade ou permissões privadas esperadas.")
 
         marker = self._root / self.MARKER
         descriptor = None
         try:
-            descriptor = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            descriptor = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
             marker_info = os.fstat(descriptor)
             if not stat.S_ISREG(marker_info.st_mode) or marker_info.st_uid != os.getuid():
-                raise RuntimeError("O marcador do diretório temporário não é um arquivo próprio.")
+                raise TemporaryCleanupRefused("O marcador do diretório temporário não é um arquivo próprio.")
             if stat.S_IMODE(marker_info.st_mode) & 0o077:
-                raise RuntimeError("As permissões do marcador temporário não são privadas.")
+                raise TemporaryCleanupRefused("As permissões do marcador temporário não são privadas.")
             token = os.read(descriptor, 128).decode("ascii")
         except (FileNotFoundError, OSError, UnicodeError) as error:
-            raise RuntimeError("Não foi possível confirmar a propriedade do diretório temporário.") from error
+            raise TemporaryCleanupRefused("Não foi possível confirmar a propriedade do diretório temporário.") from error
         finally:
             if descriptor is not None:
                 os.close(descriptor)
         try:
             root_after = self._root.lstat()
         except OSError as error:
-            raise RuntimeError("O diretório temporário mudou durante a verificação.") from error
+            raise TemporaryCleanupRefused("O diretório temporário mudou durante a verificação.") from error
         if (root_after.st_dev, root_after.st_ino) != (root_info.st_dev, root_info.st_ino):
-            raise RuntimeError("O diretório temporário foi substituído durante a verificação.")
+            raise TemporaryCleanupRefused("O diretório temporário foi substituído durante a verificação.")
         if token != self._token:
-            raise RuntimeError("A identificação do diretório temporário não confere; a limpeza foi interrompida.")
+            raise TemporaryCleanupRefused("A identificação do diretório temporário não confere; a limpeza foi interrompida.")
 
         shutil.rmtree(self._root)
         self._cleaned = True

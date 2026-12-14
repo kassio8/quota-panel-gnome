@@ -12,6 +12,7 @@ from .instance_lock import InstanceLock, InstanceLockError
 from .presentation import menu_items, summary_label
 from .settings_window import SettingsWindowController, SettingsWindowManager, show_configuration_error
 from .simulation import SimulatedQuota
+from .temporary import TemporaryCleanupRefused
 
 
 def stop_ui_resources(timers, settings_windows):
@@ -29,6 +30,21 @@ def stop_ui_resources(timers, settings_windows):
             pass
 
 
+def wait_for_query_worker(worker):
+    """Keep ownership until the worker finishes; never silently block in join()."""
+    if worker is None:
+        return True
+    if worker is threading.current_thread():
+        return False
+    warned = False
+    while worker.is_alive():
+        worker.join(timeout=1)
+        if worker.is_alive() and not warned:
+            print("Quota Panel: ainda aguardando a finalização da consulta; recursos preservados.", file=sys.stderr)
+            warned = True
+    return True
+
+
 try:
     import rumps
 except ImportError:  # Linux test/import path.
@@ -38,14 +54,27 @@ except ImportError:  # Linux test/import path.
 if rumps is not None:
     class QuotaPanel(rumps.App):
         def __init__(self, *, settings_path=None, simulated=False):
-            super().__init__("Quota Panel", title="—", quit_button=None)
             self._temporary_mode = settings_path is not None
             self._simulated = simulated or self._temporary_mode
             self._state_lock = threading.Lock()
             self._stopping = False
+            self._shutdown_requested = False
+            self._shutdown_timer = None
+            self._worker_finished = False
+            self._cleanup_status = "pending"
+            self._cleanup_attempts = 0
+            self._cleanup_retryable = False
+            self._native_quit_requested = False
+            self._exit_cleanup = None
+            self._menu_rows = {}
             self._cancel_query = threading.Event()
             self._store = SettingsStore(settings_path)
-            self._simulator = SimulatedQuota() if simulated else None
+            # rumps 0.4.0 creates its application_support directory in App.__init__.
+            # An absolute name directs that operation to our existing storage,
+            # including the private session in temporary mode.
+            super().__init__(str(self._store.path.parent.absolute()), title="—", quit_button=None)
+            self._name = "Quota Panel"
+            self._simulator = SimulatedQuota() if self._simulated else None
             self._simulation_requests = queue.Queue(maxsize=1)
             self._settings_windows = SettingsWindowManager(
                 lambda on_close: SettingsWindowController(
@@ -56,25 +85,41 @@ if rumps is not None:
             self._busy = False
             self._worker = None
             self._render({
-                "status": "loading" if simulated else "unavailable",
-                "message": "Carregando dados simulados…" if simulated else "Consultando cota…",
-                "buckets": [], "simulation": simulated,
+                "status": "loading" if self._simulated else "unavailable",
+                "message": "Carregando dados simulados…" if self._simulated else "Consultando cota…",
+                "buckets": [], "simulation": self._simulated,
             })
             self._poll_timer = rumps.Timer(self._poll, 0.1)
-            self._query_timer = rumps.Timer(self._refresh, self._store.get().interval_seconds)
+            self._query_timer = rumps.Timer(self._scheduled_refresh, self._store.get().interval_seconds)
+            self._skip_query_tick = True
             try:
                 self._poll_timer.start()
                 self._query_timer.start()
                 self._refresh()
-            except Exception:
-                self.shutdown()
+            except BaseException:
+                self.finish_shutdown()
                 raise
 
+        def _apply_interval(self, interval):
+            if self._query_timer.interval != interval:
+                # An active rumps 0.4.0 timer can ignore the interval setter.
+                # Its first fire date on start is now, not now + interval.
+                self._query_timer.stop()
+                self._query_timer.interval = interval
+                self._skip_query_tick = True
+                self._query_timer.start()
+
+        def _scheduled_refresh(self, _timer=None):
+            if self._skip_query_tick:
+                self._skip_query_tick = False
+                return
+            self._refresh()
+
         def _refresh(self, _timer=None):
-            if self._stopping:
+            if self._stopping or self._shutdown_requested:
                 return
             settings = self._store.get()
-            self._query_timer.interval = settings.interval_seconds
+            self._apply_interval(settings.interval_seconds)
             with self._state_lock:
                 if self._stopping or self._busy:
                     return
@@ -95,6 +140,7 @@ if rumps is not None:
                 self._worker = worker
                 worker.start()
             except Exception:
+                self._worker = None
                 with self._state_lock:
                     self._busy = False
                 self._render({
@@ -136,6 +182,9 @@ if rumps is not None:
                         pass
 
         def _poll(self, _timer=None):
+            if self._shutdown_requested:
+                self._quit()
+                return
             with self._state_lock:
                 if self._stopping:
                     return
@@ -169,22 +218,34 @@ if rumps is not None:
                     "Simular falha": self._simulate_failure,
                     "Simular carregamento": self._simulate_loading,
                 }
-                for item in items:
+                for index, item in enumerate(items):
+                    key = f"row-{index}"
                     if item["type"] == "separator":
-                        self.menu.add(None)
-                    elif item["type"] == "action":
-                        self.menu.add(rumps.MenuItem(item["text"], callbacks[item["text"]]))
+                        self.menu[key] = None
+                        continue
+                    callback = callbacks[item["text"]] if item["type"] == "action" else None
+                    # Reuse native items: rumps retains every MenuItem in its
+                    # class-level callback map, even after Menu.clear().
+                    row = self._menu_rows.get(key)
+                    if row is None:
+                        row = rumps.MenuItem(item["text"], callback)
+                        self._menu_rows[key] = row
                     else:
-                        self.menu.add(rumps.MenuItem(item["text"]))
+                        row.title = item["text"]
+                        if row.callback != callback:
+                            row.set_callback(callback)
+                    self.menu[key] = row
             except Exception:
                 # Preserve app lifetime and title if an individual menu item fails.
                 try:
                     self.menu.clear()
-                    self.menu.add(rumps.MenuItem("Sair", self._quit))
+                    self.menu["quit"] = rumps.MenuItem("Sair", self._quit)
                 except Exception:
                     pass
 
         def _open_config(self, _sender=None):
+            if self._stopping or self._shutdown_requested:
+                return
             try:
                 self._settings_windows.show()
             except Exception as error:
@@ -196,8 +257,9 @@ if rumps is not None:
         def _settings_saved(self):
             self._store.invalidate()
             settings = self._store.get()
-            self._query_timer.interval = settings.interval_seconds
-            self._refresh()
+            if not self._stopping and not self._shutdown_requested:
+                self._apply_interval(settings.interval_seconds)
+                self._refresh()
 
         def _simulate_failure(self, _sender=None):
             self._queue_simulation("error", 0)
@@ -217,11 +279,66 @@ if rumps is not None:
                     return
             self._refresh()
 
-        def _quit(self, _sender=None):
+        def request_shutdown(self, *_args):
+            # Signal handlers must not acquire locks or call AppKit while
+            # interrupting another callback. The polling timer handles exit.
+            self._shutdown_requested = True
+
+        def run(self, **options):
+            def install_interrupt_handler():
+                # rumps calls installMachInterrupt before before_start and
+                # replaces SIGINT with PyObjC's native handler. Replace that
+                # handler on the same Mach signal API, ahead of the event loop.
+                from PyObjCTools import MachSignals
+                MachSignals.signal(signal.SIGINT, self.request_shutdown)
+                MachSignals.signal(signal.SIGTERM, self.request_shutdown)
+
+            rumps.events.before_start.register(install_interrupt_handler)
+            rumps.events.before_quit.register(self._before_native_quit)
             try:
-                self.shutdown()
+                return super().run(**options)
             finally:
-                rumps.quit_application()
+                try:
+                    self._finish_exit()
+                finally:
+                    rumps.events.before_start.unregister(install_interrupt_handler)
+                    rumps.events.before_quit.unregister(self._before_native_quit)
+
+        def _quit(self, _sender=None):
+            if self._native_quit_requested or self._shutdown_timer is not None:
+                return
+            self.shutdown()
+            if self._worker is not None and self._worker.is_alive():
+                # Do not terminate Cocoa or freeze the menu while the worker
+                # is still reaping its child. Only this completion timer lives.
+                self._shutdown_timer = rumps.Timer(self._complete_quit, 0.1)
+                self._shutdown_timer.start()
+            else:
+                self._complete_quit()
+
+        def _complete_quit(self, _timer=None):
+            if self._native_quit_requested or (self._worker is not None and self._worker.is_alive()):
+                return
+            # The cooperative path never waits for a live worker in Cocoa.
+            # If cleanup is refused or fails twice, report the residue and
+            # still allow exit, since the worker itself has already finished.
+            self._finish_exit()
+            if not self._worker_finished:
+                return
+            self._native_quit_requested = True
+            rumps.quit_application()
+
+        def _before_native_quit(self):
+            # rumps emits before_quit from applicationWillTerminate, a
+            # notification that cannot veto or defer native termination.
+            self._native_quit_requested = True
+            self._finish_exit()
+
+        def _finish_exit(self):
+            complete = self.finish_shutdown()
+            if not complete and self._cleanup_retryable:
+                complete = self.finish_shutdown()
+            return complete
 
         def shutdown(self):
             with self._state_lock:
@@ -239,6 +356,45 @@ if rumps is not None:
             if worker is not None and worker is not threading.current_thread():
                 worker.join(timeout=1)
 
+        def finish_shutdown(self):
+            """Complete ownership cleanup, with at most two attempts on I/O errors."""
+            self.shutdown()
+            if not self._worker_finished:
+                # Called from before_quit or after the event loop has returned.
+                # The menu path has already checked for a finished worker.
+                if not wait_for_query_worker(getattr(self, "_worker", None)):
+                    return False
+                self._worker_finished = True
+            if self._shutdown_timer is not None:
+                self._shutdown_timer.stop()
+            if self._cleanup_status == "complete":
+                return True
+            if (self._cleanup_status in ("running", "refused")
+                    or self._cleanup_attempts >= 2
+                    or (self._cleanup_status == "failed" and not self._cleanup_retryable)):
+                return False
+            self._cleanup_attempts += 1
+            self._cleanup_status = "running"
+            self._cleanup_retryable = False
+            try:
+                if self._exit_cleanup is not None:
+                    self._exit_cleanup()
+            except TemporaryCleanupRefused as error:
+                self._cleanup_status = "refused"
+                print(f"Quota Panel: limpeza recusada por segurança: {error}", file=sys.stderr)
+            except Exception as error:
+                self._cleanup_status = "failed"
+                # Only TemporarySession.cleanup can safely retry an I/O
+                # error by revalidating its ownership marker. Repeating a
+                # failed descriptor close cannot establish that the first
+                # close succeeded and may risk a reused descriptor.
+                self._cleanup_retryable = (self._temporary_mode and isinstance(error, OSError)
+                                           and self._cleanup_attempts < 2)
+                print(f"Quota Panel: limpeza incompleta: {error}", file=sys.stderr)
+            else:
+                self._cleanup_status = "complete"
+            return self._cleanup_status == "complete"
+
 
 else:
     class QuotaPanel:
@@ -249,7 +405,7 @@ else:
 def main():
     lock = InstanceLock()
     try:
-        acquired = lock.acquire(timeout=2)
+        acquired = lock.acquire_for_startup(timeout=2)
     except InstanceLockError as error:
         print(f"Quota Panel: não foi possível iniciar com segurança: {error}", file=sys.stderr)
         return 1
@@ -262,6 +418,8 @@ def main():
 
     app = None
     previous_handlers = {}
+    result = 0
+    cleanup_complete = False
     try:
         try:
             import rumps as _rumps
@@ -270,36 +428,39 @@ def main():
 
         def request_shutdown(_signum, _frame):
             if app is not None:
-                app.shutdown()
-                _rumps.quit_application()
+                app.request_shutdown()
             else:
                 raise SystemExit(0)
 
         for signum in (signal.SIGINT, signal.SIGTERM):
             previous_handlers[signum] = signal.signal(signum, request_shutdown)
         app = QuotaPanel()
+        app._exit_cleanup = lock.release
         try:
             from AppKit import NSApplication
             NSApplication.sharedApplication().setActivationPolicy_(1)
         except ImportError:
             pass
-        return app.run() or 0
+        result = app.run() or 0
     finally:
         try:
-            if app is not None:
+            if app is not None and hasattr(app, "_finish_exit"):
+                cleanup_complete = app._finish_exit()
+            else:
+                # Startup failed or a non-native test double returned. The
+                # caller still owns the lock, and may release it only once
+                # the worker has finished.
                 try:
-                    app.shutdown()
+                    if app is not None:
+                        app.shutdown()
                 finally:
-                    # The menu loop has returned, so waiting here does not
-                    # freeze the UI. Keep the singleton lock until the query's
-                    # finally block has closed pipes and reaped its child group.
-                    worker = getattr(app, "_worker", None)
-                    if worker is not None and worker is not threading.current_thread():
-                        worker.join()
+                    if wait_for_query_worker(getattr(app, "_worker", None)):
+                        lock.release()
+                        cleanup_complete = True
         finally:
             for signum, handler in previous_handlers.items():
                 try:
                     signal.signal(signum, handler)
                 except (OSError, ValueError):
                     pass
-            lock.release()
+    return result or (0 if cleanup_complete else 1)

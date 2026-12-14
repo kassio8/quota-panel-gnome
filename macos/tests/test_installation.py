@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import os
+import contextlib
+import io
 import plistlib
 import threading
 import tempfile
+import subprocess
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +20,7 @@ from quota_panel.installation import (
     InstallationManager,
     LaunchAgent,
     confirm_purge,
+    main as installation_main,
 )
 from quota_panel.launchagent import plist as make_plist
 from quota_panel.temporary import TemporarySession
@@ -363,3 +368,272 @@ class InstallationTests(unittest.TestCase):
         preserved = self.manager.uninstall()
         self.assertTrue(unknown.exists())
         self.assertIn(str(release), preserved)
+
+    def test_remove_generated_bytecode_and_keep_unknown_marker_for_retry(self):
+        release = self.install()
+        package = release / "quota_panel"
+        cache = package / "__pycache__"
+        cache.mkdir(exist_ok=True)
+        generated = cache / "app.cpython-312.opt-1.pyc"
+        generated.write_bytes(b"generated after manifest")
+        (package / "app.pyc").write_bytes(b"generated after manifest")
+        unknown = cache / "foreign.cpython-312.pyc"
+        unknown.write_text("preserve")
+        preserved = self.manager.uninstall()
+        self.assertFalse(generated.exists())
+        self.assertFalse((package / "app.pyc").exists())
+        self.assertTrue(unknown.exists())
+        self.assertTrue((release / ".quota-panel-install").exists())
+        self.assertIn(str(release), preserved)
+        unknown.unlink()
+        self.manager.uninstall()
+        self.assertFalse(release.exists())
+
+    def test_cleanup_does_not_traverse_replaced_manifest_directory(self):
+        import shutil
+        release = self.install()
+        external = self.home / "external"
+        external.mkdir()
+        sentinel = external / "app.py"
+        sentinel.write_text("preserve")
+        package = release / "quota_panel"
+        shutil.rmtree(package)
+        package.symlink_to(external, target_is_directory=True)
+        self.manager.uninstall()
+        self.assertEqual(sentinel.read_text(), "preserve")
+        self.assertTrue(package.is_symlink())
+        self.assertTrue((release / ".quota-panel-install").exists())
+        package.unlink()
+        self.manager.uninstall()
+        self.assertFalse(release.exists())
+
+    def test_reinstall_retains_unverified_previous_releases_and_unknown_files(self):
+        first = self.install()
+        second = self.install()
+        unknown = self.manager.versions_dir / "unknown"
+        unknown.mkdir()
+        (unknown / "keep").write_text("preserve")
+        third = self.install()
+        self.assertTrue(first.exists())
+        self.assertTrue(second.exists())
+        self.assertTrue(third.exists())
+        self.assertTrue((unknown / "keep").exists())
+        self.runner.fail_next_bootstrap = True
+        with self.assertRaises(InstallationError):
+            self.install()
+        self.assertTrue(second.exists())
+        self.assertTrue(third.exists())
+        self.assertEqual(plistlib.loads(self.manager.plist_path.read_bytes())["EnvironmentVariables"]["PYTHONPATH"], str(third))
+
+    def test_bootstrap_success_without_health_evidence_preserves_last_functional_release(self):
+        first = self.install()
+        second = self.install()
+        third = self.install()
+        # Only the first version may ever have started successfully; bootstrap
+        # returns registration success even if neither subsequent app works.
+        self.assertTrue(first.exists(), "last potentially functional release was deleted")
+        self.assertTrue(second.exists())
+        self.assertTrue(third.exists())
+        self.assertTrue((first / ".quota-panel-install").is_file())
+        self.assertEqual(plistlib.loads(self.manager.plist_path.read_bytes())["EnvironmentVariables"]["PYTHONPATH"], str(third))
+
+    def test_failed_bootstrap_with_unknown_agent_state_preserves_new_release(self):
+        previous = self.install()
+        new_release = None
+        base_runner = self.runner
+        uncertain = False
+
+        def failing_runner(command, **kwargs):
+            nonlocal new_release, uncertain
+            if command[:2] == ["launchctl", "bootstrap"]:
+                data = plistlib.loads(self.manager.plist_path.read_bytes())
+                new_release = Path(data["EnvironmentVariables"]["PYTHONPATH"])
+                uncertain = True
+                return SimpleNamespace(returncode=5, stdout="", stderr="bootstrap uncertain")
+            if uncertain and command[:2] == ["launchctl", "print"]:
+                return SimpleNamespace(returncode=9, stdout="", stderr="unknown agent state")
+            return base_runner(command, **kwargs)
+
+        self.manager.runner = failing_runner
+        self.manager.agent.runner = failing_runner
+        with self.assertRaisesRegex(InstallationError, "recuperação não foi confirmada"):
+            self.install()
+        self.assertTrue(previous.exists())
+        self.assertIsNotNone(new_release)
+        self.assertTrue(new_release.exists())
+
+    def test_launchagent_startup_waits_for_installation_guard(self):
+        entered = self.home / "startup-entered"
+        code = """
+import sys, types
+from pathlib import Path
+sys.modules["AppKit"] = None
+sys.modules["rumps"] = None
+from quota_panel import app
+Path.home().joinpath('startup-entered').touch()
+sys.modules['rumps'] = types.ModuleType('rumps')
+class FakeApp:
+    def run(self):
+        print('application-started', flush=True)
+        return 0
+    def shutdown(self):
+        pass
+app.QuotaPanel = FakeApp
+raise SystemExit(app.main())
+"""
+        process = None
+        base_runner = self.runner
+
+        def launch_runner(command, **kwargs):
+            nonlocal process
+            result = base_runner(command, **kwargs)
+            if command[:2] == ["launchctl", "bootstrap"] and result.returncode == 0:
+                env = dict(os.environ, HOME=str(self.home), PYTHONPATH=str(self.source))
+                process = subprocess.Popen([sys.executable, "-c", code], env=env,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                deadline = time.monotonic() + 3
+                while not entered.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(entered.exists())
+                # Simulate registration followed by slow installer work.
+                time.sleep(2.2)
+                self.assertIsNone(process.poll(), "startup exited while installation was in progress")
+            return result
+
+        self.manager.runner = launch_runner
+        self.manager.agent.runner = launch_runner
+        try:
+            self.install()
+            output, errors = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, errors)
+            self.assertIn("application-started", output)
+        finally:
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=5)
+
+    def test_failed_bootstrap_and_failed_bootout_preserve_candidate(self):
+        previous = self.install()
+        base_runner = self.runner
+        candidate = None
+
+        def reported_failure_after_registration(command, **kwargs):
+            nonlocal candidate
+            result = base_runner(command, **kwargs)
+            if command[:2] == ["launchctl", "bootstrap"]:
+                candidate = Path(plistlib.loads(self.manager.plist_path.read_bytes())["EnvironmentVariables"]["PYTHONPATH"])
+                base_runner.fail_bootout = True
+                return SimpleNamespace(returncode=5, stdout="", stderr="bootstrap reported failure")
+            return result
+
+        self.manager.runner = reported_failure_after_registration
+        self.manager.agent.runner = reported_failure_after_registration
+        with self.assertRaisesRegex(InstallationError, "recuperação não foi confirmada"):
+            self.install()
+        self.assertTrue(self.runner.loaded)
+        self.assertTrue(previous.exists())
+        self.assertTrue(candidate.exists())
+        self.assertEqual(plistlib.loads(self.manager.plist_path.read_bytes())["EnvironmentVariables"]["PYTHONPATH"], str(candidate))
+
+    def test_retention_reporting_error_does_not_rollback_new_registration(self):
+        previous = self.install()
+        with mock.patch.object(self.manager, "_report_retained_releases", side_effect=OSError("mock inspection failure")):
+            with mock.patch("quota_panel.installation.sys.stderr") as stderr:
+                current = self.install()
+        self.assertTrue(previous.exists())
+        self.assertTrue(current.exists())
+        self.assertTrue(self.runner.loaded)
+        self.assertEqual(plistlib.loads(self.manager.plist_path.read_bytes())["EnvironmentVariables"]["PYTHONPATH"], str(current))
+        stderr.write.assert_called()
+
+    def test_purge_preserves_files_through_symlinked_logs_parent(self):
+        release = self.install()
+        logs_parent = self.manager.logs_dir.parent
+        external = self.home / "external-logs"
+        external.mkdir()
+        (external / "QuotaPanel").mkdir()
+        sentinel = external / "QuotaPanel" / "stdout.log"
+        sentinel.write_text("preserve")
+        self.manager.logs_dir.rmdir()
+        logs_parent.rmdir()
+        logs_parent.symlink_to(external, target_is_directory=True)
+        with self.assertRaises(InstallationError):
+            self.manager.uninstall(purge=True, confirmed=True)
+        self.assertEqual(sentinel.read_text(), "preserve")
+        self.assertTrue(release.exists())
+        self.assertTrue(self.runner.loaded)
+
+    def test_legacy_venv_without_manifest_is_preserved_and_reported(self):
+        release = self.install()
+        legacy_venv = self.manager.app_dir / "venv"
+        legacy_venv.mkdir()
+        unknown = legacy_venv / "user-notes.txt"
+        unknown.write_text("preserve")
+        preserved = self.manager.uninstall(purge=True, confirmed=True)
+        self.assertFalse(release.exists())
+        self.assertEqual(unknown.read_text(), "preserve")
+        self.assertIn(str(legacy_venv), preserved)
+
+    def test_release_id_collision_never_removes_existing_installation(self):
+        active = self.install()
+        sentinel = active / "keep.txt"
+        sentinel.write_text("preserve")
+        with mock.patch("quota_panel.installation.uuid.uuid4", return_value=SimpleNamespace(hex=active.name)):
+            with self.assertRaises(InstallationError):
+                self.install()
+        self.assertTrue(active.exists())
+        self.assertEqual(sentinel.read_text(), "preserve")
+        self.assertTrue(self.runner.loaded)
+        self.assertEqual(plistlib.loads(self.manager.plist_path.read_bytes())["EnvironmentVariables"]["PYTHONPATH"], str(active))
+
+    def test_retention_preserves_release_with_active_process_and_after_exit(self):
+        first = self.install()
+        second = self.install()
+        base_runner = self.runner
+
+        def running_after_registration(command, **kwargs):
+            result = base_runner(command, **kwargs)
+            if command[:2] == ["launchctl", "bootstrap"] and result.returncode == 0:
+                base_runner.process_lines = f"501 {first / 'venv' / 'bin' / 'python'} -m quota_panel\n"
+            return result
+
+        self.manager.runner = running_after_registration
+        self.manager.agent.runner = running_after_registration
+        with contextlib.redirect_stderr(io.StringIO()) as warnings:
+            third = self.install()
+        self.assertTrue(first.exists())
+        self.assertTrue(second.exists())
+        self.assertTrue(third.exists())
+        self.assertIn(str(first), warnings.getvalue())
+        self.runner.process_lines = ""
+        self.manager.runner = base_runner
+        self.manager.agent.runner = base_runner
+        self.install()
+        self.assertTrue(first.exists())
+        self.assertTrue(second.exists())
+        self.assertTrue(third.exists())
+        self.manager.uninstall()
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+        self.assertFalse(third.exists())
+
+    def test_purge_command_reports_residues_and_distinguishes_intentional_locks(self):
+        release = self.install()
+        unknown = release / "user-notes.txt"
+        unknown.write_text("preserve")
+        with mock.patch("quota_panel.installation.InstallationManager", return_value=self.manager), \
+             mock.patch("quota_panel.installation.confirm_purge", return_value=True):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                result = installation_main(["uninstall", "--purge"])
+            self.assertEqual(result, 1)
+            self.assertIn("Desinstalação incompleta", output.getvalue())
+            self.assertIn(str(unknown), output.getvalue())
+            self.assertTrue(unknown.exists())
+            unknown.unlink()
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                result = installation_main(["uninstall", "--purge"])
+            self.assertEqual(result, 0)
+            self.assertIn("bloqueios de segurança", output.getvalue())
+            self.assertNotIn("Desinstalação incompleta", output.getvalue())
+            self.assertFalse(release.exists())

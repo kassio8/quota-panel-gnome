@@ -19,9 +19,9 @@ class InstanceLockError(RuntimeError):
 class InstanceLock:
     """An advisory lock whose lifetime is the open file descriptor, not a PID."""
 
-    def __init__(self, home=None):
+    def __init__(self, home=None, *, installation=False):
         self.home = Path(home) if home is not None else Path.home()
-        self.path = config_dir(self.home) / ".instance.lock"
+        self.path = config_dir(self.home) / (".installation.lock" if installation else ".instance.lock")
         self._fd = None
 
     def _prepare_parent(self):
@@ -42,7 +42,7 @@ class InstanceLock:
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
                 raise InstanceLockError("A pasta do Quota Panel é simbólica ou pertence a outro usuário.")
 
-    def acquire(self, *, timeout=0):
+    def acquire(self, *, timeout=0, shared=False):
         if self._fd is not None:
             return True
         self._prepare_parent()
@@ -60,7 +60,7 @@ class InstanceLock:
             deadline = time.monotonic() + max(0, timeout)
             while True:
                 try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(descriptor, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
                     self._fd = descriptor
                     return True
                 except BlockingIOError:
@@ -70,6 +70,21 @@ class InstanceLock:
         finally:
             if self._fd is None:
                 os.close(descriptor)
+
+    def acquire_for_startup(self, *, installation_timeout=30, timeout=2):
+        """Do not mistake an installer holding the instance lock for a duplicate.
+
+        The shared installation gate is held only while acquiring the instance
+        lock. Install/uninstall holds that gate exclusively for its transaction.
+        A timeout is an error (launchd may retry), not a successful duplicate.
+        """
+        gate = InstanceLock(self.home, installation=True)
+        if not gate.acquire(timeout=installation_timeout, shared=True):
+            raise InstanceLockError("Instalação ou remoção em andamento; tente novamente.")
+        try:
+            return self.acquire(timeout=timeout)
+        finally:
+            gate.release()
 
     def release(self):
         descriptor, self._fd = self._fd, None

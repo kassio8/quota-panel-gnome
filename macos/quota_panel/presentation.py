@@ -68,7 +68,10 @@ def menu_items(quota) -> list[dict[str, Any]]:
             windows = bucket.get("windows")
             if not isinstance(windows, list) or not windows:
                 continue
-            items.append({"text": bucket.get("name", ""), "type": "separator"})
+            name = bucket.get("name")
+            if not isinstance(name, str) or not name.strip():
+                name = bucket.get("id") or "Cota"
+            items.append({"text": str(name), "type": "header"})
             for window in windows:
                 items.append({"text": window_label(window), "type": "line"})
                 items.append({"text": reset_label(window.get("resetsAt")), "type": "line"})
